@@ -109,6 +109,7 @@
         <logicalFolder name="MiWiPRO" displayName="MiWiPRO" projectFiles="true">
           <itemPath>../../../../Microchip/Include/WirelessProtocols/MiWiPRO/ConfigMiWiPRO.h</itemPath>
           <itemPath>../../../../Microchip/Include/WirelessProtocols/MiWiPRO/MiWiPRO.h</itemPath>
+          <itemPath>../../../../Microchip/Include/WirelessProtocols/MiWiPRO/MiWiPRO_Test.h</itemPath>
         </logicalFolder>
         <logicalFolder name="P2P" displayName="P2P" projectFiles="true">
           <itemPath>../../../../Microchip/Include/WirelessProtocols/P2P/ConfigP2P.h</itemPath>
@@ -263,6 +264,7 @@
         </logicalFolder>
         <logicalFolder name="MiWiPRO" displayName="MiWiPRO" projectFiles="true">
           <itemPath>../../../../Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c</itemPath>
+          <itemPath>../../../../Microchip/WirelessProtocols/MiWiPRO/MiWiPRO_Test.c</itemPath>
         </logicalFolder>
         <logicalFolder name="P2P" displayName="P2P" projectFiles="true">
           <itemPath>../../../../Microchip/WirelessProtocols/P2P/P2P.c</itemPath>
@@ -312,7 +314,7 @@
         <targetDevice>PIC32MX695F512L</targetDevice>
         <targetHeader></targetHeader>
         <targetPluginBoard></targetPluginBoard>
-        <platformTool>noID</platformTool>
+        <platformTool></platformTool>
         <languageToolchain>XC32</languageToolchain>
         <languageToolchainVersion>1.33</languageToolchainVersion>
         <platform>3</platform>
@@ -381,6 +383,10 @@
         </C32CPP>
         <C32Global>
         </C32Global>
+      </item>
+      <item path="../../../../Microchip/Include/WirelessProtocols/MiWiPRO/MiWiPRO.h"
+            ex="true"
+            overriding="false">
       </item>
       <item path="../../../../Microchip/TCPIP Stack/WiFi/WFDriverCom.c"
             ex="true"
@@ -471,6 +477,10 @@
         </C32CPP>
         <C32Global>
         </C32Global>
+      </item>
+      <item path="../../../../Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c"
+            ex="true"
+            overriding="false">
       </item>
       <item path="../MainDemo.c" ex="true" overriding="false">
         <C32>
