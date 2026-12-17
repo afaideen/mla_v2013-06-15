@@ -11,7 +11,7 @@
 *
 * Copyright and Disclaimer Notice
 *
-* Copyright © 2007-2010 Microchip Technology Inc.  All rights reserved.
+* Copyright ¬© 2007-2010 Microchip Technology Inc.  All rights reserved.
 *
 * Microchip licenses to you the right to use, modify, copy and distribute 
 * Software only when embedded on a Microchip microcontroller or digital 
@@ -22,7 +22,7 @@
 * You should refer to the license agreement accompanying this Software for 
 * additional information regarding your rights and obligations.
 *
-* SOFTWARE AND DOCUMENTATION ARE PROVIDED ìAS ISî WITHOUT WARRANTY OF ANY 
+* SOFTWARE AND DOCUMENTATION ARE PROVIDED ‚ÄúAS IS‚Äù WITHOUT WARRANTY OF ANY 
 * KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION, ANY 
 * WARRANTY OF MERCHANTABILITY, TITLE, NON-INFRINGEMENT AND FITNESS FOR A 
 * PARTICULAR PURPOSE. IN NO EVENT SHALL MICROCHIP OR ITS LICENSORS BE 
@@ -62,6 +62,22 @@ BYTE SPIGet(void);
 
 void SPIPut2(BYTE v);
 BYTE SPIGet2(void);
+
+/* PIC32MX eval board: one foreground owner of the shared radio/EEPROM SPI1.
+ * Call with both CS lines high; do not nest or call from an ISR. */
+#if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
+typedef struct
+{
+    BYTE savedRFIE;
+    DWORD startTick;
+} MSPI_EEPROM_TRANSACTION;
+
+extern volatile DWORD mspiEepromTransactions;
+extern volatile DWORD mspiEepromMaskMaxTicks;
+extern volatile DWORD mspiEepromPendingIrqs;
+void MSPI_EepromBegin(MSPI_EEPROM_TRANSACTION *transaction);
+void MSPI_EepromEnd(const MSPI_EEPROM_TRANSACTION *transaction);
+#endif
 
 /************************ MACROS ***********************************/
 #define SPIInit()   SSPIF = 1

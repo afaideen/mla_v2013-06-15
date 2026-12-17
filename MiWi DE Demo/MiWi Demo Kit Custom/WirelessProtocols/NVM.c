@@ -151,6 +151,106 @@
     
     #if defined(USE_EXTERNAL_EEPROM)
 
+        #if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
+        /* PHASE16 EEPROM NVM BEGIN */
+        /* Foreground only. Each status, read or write command owns SPI1 only
+         * until EEPROM CS returns high. The WIP polling delay never holds
+         * the radio interrupt disabled. Keep the legacy synchronous API. */
+        static void NVMAddress(BYTE opcode, WORD addr)
+        {
+            #if MCHP_EEPROM < MCHP_4KBIT
+                EESPIPut(opcode);
+                EESPIPut((BYTE)addr);
+            #elif MCHP_EEPROM == MCHP_4KBIT
+                EESPIPut((BYTE)(opcode | ((addr > 0xFF) ? 0x08 : 0)));
+                EESPIPut((BYTE)addr);
+            #else
+                EESPIPut(opcode);
+                EESPIPut((BYTE)(addr >> 8));
+                EESPIPut((BYTE)addr);
+            #endif
+        }
+
+        static BYTE NVMReadStatus(void)
+        {
+            MSPI_EEPROM_TRANSACTION transaction;
+            BYTE status;
+            MSPI_EepromBegin(&transaction);
+            EESPIPut(SPI_RD_STATUS);
+            status = EESPIGet();
+            MSPI_EepromEnd(&transaction);
+            return status;
+        }
+
+        static void NVMWaitReady(void)
+        {
+            /* A synchronous wait is retained until the later persistence
+             * state machine and error propagation are implemented. */
+            do
+            {
+                Delay10us(1);
+            } while (NVMReadStatus() & 0x01);
+        }
+
+        void NVMRead(BYTE *dest, WORD addr, WORD count)
+        {
+            MSPI_EEPROM_TRANSACTION transaction;
+            WORD chunk;
+            WORD i;
+
+            if (!count) return;
+            NVMWaitReady();
+            while (count)
+            {
+                /* Bound even large table reads to a page-sized SPI burst. */
+                chunk = (count > NVM_PAGE_SIZE) ? NVM_PAGE_SIZE : count;
+                Delay10us(1);
+                MSPI_EepromBegin(&transaction);
+                NVMAddress(SPI_READ, addr);
+                for (i = 0; i < chunk; ++i)
+                    *dest++ = EESPIGet();
+                MSPI_EepromEnd(&transaction);
+                addr += chunk;
+                count -= chunk;
+            }
+        }
+
+        void NVMWrite(BYTE *source, WORD addr, WORD count)
+        {
+            MSPI_EEPROM_TRANSACTION transaction;
+            WORD chunk;
+            WORD i;
+
+            if (!count) return;
+            NVMWaitReady();
+            while (count)
+            {
+                /* Never cross a physical page boundary or emit empty WRITE. */
+                chunk = NVM_PAGE_SIZE - (addr & (NVM_PAGE_SIZE - 1));
+                if (chunk > count) chunk = count;
+
+                Delay10us(1);
+                MSPI_EepromBegin(&transaction);
+                EESPIPut(SPI_EN_WRT);
+                MSPI_EepromEnd(&transaction);
+
+                /* Allow CS high time and let pending radio IRQ run. */
+                Delay10us(1);
+                MSPI_EepromBegin(&transaction);
+                NVMAddress(SPI_WRITE, addr);
+                for (i = 0; i < chunk; ++i)
+                    EESPIPut(*source++);
+                MSPI_EepromEnd(&transaction);
+
+                /* CS high starts the internal EEPROM programming cycle.
+                 * Radio ISR owns SPI1 whenever EEPROM is deselected. */
+                NVMWaitReady();
+                addr += chunk;
+                count -= chunk;
+            }
+        }
+        /* PHASE16 EEPROM NVM END */
+        #else
         /*********************************************************************
         * Function:         void NVMRead(BYTE *dest, BYTE addr, BYTE count)
         *
@@ -293,6 +393,7 @@ EEPROM_NEXT_PAGE:
             #endif
             
         }
+        #endif /* shared PIC32MX SPI1 */
     #endif
  
  
