@@ -150,6 +150,13 @@ typedef enum
 BYTE MiWiPRO_SelectParent(WORD pan, BYTE after);
 BOOL MiWiPRO_AssociationStart(BYTE index);
 MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void);
+/* Foreground recovery owns RX only while BUSY. Backoff keeps the old
+ * association live so children and normal reporting can still run. */
+typedef enum {
+    MIWI_REJOIN_IDLE, MIWI_REJOIN_WAIT, MIWI_REJOIN_BUSY,
+    MIWI_REJOIN_DONE, MIWI_REJOIN_FAULT
+} MIWI_REJOIN_STATUS;
+MIWI_REJOIN_STATUS MiWiPRO_RejoinTask(BOOL parentLost);
 BOOL MiWiPRO_ScanStart(BYTE duration, DWORD channels);
 void MiWiPRO_ScanCancel(void);
 MIWI_SCAN_STATUS MiWiPRO_ScanTask(BYTE *count);

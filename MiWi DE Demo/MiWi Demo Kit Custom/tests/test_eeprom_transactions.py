@@ -164,6 +164,65 @@ static void reboot_model(void)
     nvmFaultCode=0; nvmAsyncState=NVM_ASYNC_IDLE; nvmJournalReady=FALSE;
     busy=wel=op=data_len=pos=0; RFIE=1; expected_ie=1; RF_INT_PIN=1; MAC_nCS=1;
 }
+/* Exercise every parent alignment, including a full table with the last
+ * slot straddling the page that carries the Phase 22 format marker. */
+static void interrupted_join(const BYTE *image)
+{
+    static unsigned slot, page, prefix;
+    static BYTE expected[256], entry[14], committed[256];
+    static NVM_JOIN_STATE state;
+    unsigned i;
+    for (slot=0; slot<5; ++slot)
+    {
+        memset(entry,0xAC,sizeof(entry));
+        memset(&state,0x35,sizeof(state));
+        state.parent=(BYTE)slot;
+        memcpy(expected,image,256);
+        memcpy(expected+14*slot,entry,14);
+        memcpy(expected+80,&state,sizeof(state));
+        memcpy(expected+84,image+84,4);
+        for (page=1;page<=15;++page)
+            for (prefix=0;prefix<=16;++prefix)
+            {
+                reboot_model();
+                memcpy(memory,page<=10 ? image : committed,256);
+                if (page<=10) assert(NVMInit());
+                cut_write=writes+(page<=10 ? page : page-10);
+                cut_prefix=prefix;
+                if (setjmp(power_cut)==0)
+                {
+                    if (page<=10)
+                    {
+                        assert(NVMAsyncScheduleJoin((BYTE)slot,entry,&state));
+                        while (NVMAsyncBusy())
+                        {
+                            i=mspiEepromTransactions;
+                            NVMAsyncTask();
+                            assert(mspiEepromTransactions-i<=1);
+                        }
+                    }
+                    else assert(NVMInit());
+                    assert(0); /* all selected writes must be reached */
+                }
+                cut_write=0;
+                if (page==6 && prefix==0) memcpy(committed,memory,256);
+                reboot_model();
+                assert(NVMInit());
+                assert(!memcmp(memory,(page<5 || (page==5 && prefix<16)) ?
+                               image : expected,NVM_HOME_SIZE));
+                assert(!memcmp(memory+192,image+192,64));
+                assert(NVMInit());
+            }
+        reboot_model();
+        memcpy(memory,image,256);
+        assert(NVMInit() && NVMAsyncScheduleJoin((BYTE)slot,entry,&state));
+        memset(entry,0,sizeof(entry));
+        memset(&state,0,sizeof(state));
+        NVMAsyncFlush();
+        assert(!memcmp(memory,expected,NVM_HOME_SIZE));
+    }
+    puts("PASS: 1275 rejoin power cuts across five slots, including interrupted boot replay");
+}
 static void interrupted_recovery(const BYTE *image, const BYTE *expected, BOOL reset)
 {
     static unsigned page, prefix;
@@ -394,6 +453,7 @@ int main(void)
         }
         assert(done && cases>500);
         printf("PASS: %u interruption cases, including torn page writes; old/new home, EUI, repeated boot\n",cases);
+        interrupted_join(old);
         /* Interrupt the actual synchronous boot replay itself at each page/byte. */
         memcpy(memory,old,256);
         assert(NVMInit());

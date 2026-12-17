@@ -130,6 +130,7 @@ typedef struct
 } APP_REPORT_DIAGNOSTICS;
 void APP_ReportGetDiagnostics(APP_REPORT_DIAGNOSTICS *out);
 void APP_ReportReset(void);
+void APP_ReportRejoined(void);
 void APP_ReportTask(void);
 void APP_ReportGetStats(APP_REPORT_STATS *out);
 /* Foreground application RX FIFO. The exposed message is valid until discard. */

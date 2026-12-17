@@ -482,6 +482,51 @@
     
 #ifdef MIWI_PRO_ASYNC_TX
 static BOOL legacyJoining;
+#ifdef NVM_ASYNC_ENABLED
+static struct {
+    MIWI_REJOIN_STATUS status;
+    MIWI_TICK since;
+    DWORD delay;
+    BYTE exponent, choice, token;
+    BOOL joining;
+} recovery;
+
+static BOOL Recovering(void)
+{
+    return recovery.status == MIWI_REJOIN_BUSY;
+}
+
+/* Follow at most one full tree. Unknown ancestry cannot prove that a
+ * potential parent is outside this coordinator's own subtree. */
+static BOOL SafeAncestor(BYTE child, BYTE parent)
+{
+    BYTE depth;
+    if (!child || child >= NUM_COORDINATOR) return FALSE;
+    for (depth = 0; depth < NUM_COORDINATOR; ++depth)
+    {
+        if (!parent) return TRUE;
+        if (parent >= NUM_COORDINATOR || parent == child) return FALSE;
+        parent = FamilyTree[parent];
+    }
+    return FALSE;
+}
+
+static BOOL RejoinCandidate(WORD pan, BYTE parent)
+{
+    BYTE i;
+    if (pan != myPANID.Val || parent >= NUM_COORDINATOR) return FALSE;
+    if (role == ROLE_COORDINATOR && !SafeAncestor(myShortAddress.v[1], parent))
+        return FALSE;
+    /* Never alias a second live slot or overwrite a child. */
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        if (i != myParent && ConnectionTable[i].status.bits.isValid &&
+            ConnectionTable[i].status.bits.shortAddressValid &&
+            ConnectionTable[i].PANID.Val == pan &&
+            ConnectionTable[i].AltAddress.Val == ((WORD)parent << 8))
+            return FALSE;
+    return TRUE;
+}
+#endif
 /* Only fresh, direct, open coordinators on the selected channel. A
  * previous-connections-only beacon cannot prove admission after reset. */
 static BOOL ParentEligible(BYTE index)
@@ -492,6 +537,9 @@ static BOOL ParentEligible(BYTE index)
         !(FULL_CHANNEL_MAP & ((DWORD)1 << currentChannel)))
         return FALSE;
     r = &ActiveScanResults[index];
+#ifdef NVM_ASYNC_ENABLED
+    if (Recovering() && !RejoinCandidate(r->PANID.Val, r->Address[1])) return FALSE;
+#endif
     return r->Channel == currentChannel && r->PANID.Val != 0xFFFF &&
         r->Capability.bits.Direct && r->Capability.bits.AllowJoin &&
         r->Capability.bits.altSrcAddr && !r->Address[0] &&
@@ -536,6 +584,11 @@ static struct
     BYTE peer[ADDITIONAL_NODE_ID_SIZE];
 #endif
     BOOL transmitting, received, denied;
+#ifdef NVM_ASYNC_ENABLED
+    BOOL saving;
+    CONNECTION_ENTRY entry;
+    NVM_JOIN_STATE snapshot;
+#endif
 } association;
 
 static void AssociationResponse(void)
@@ -555,6 +608,30 @@ static void AssociationResponse(void)
             association.assigned.Val == association.parent.Val ||
             (association.assigned.v[0] && association.assigned.v[1] != association.parent.v[1]))
             return;
+#ifdef NVM_ASYNC_ENABLED
+        if (Recovering())
+        {
+            BYTE i;
+            /* A coordinator must retain its whole address prefix. The
+             * extended response identifies the approving parent, even
+             * when a delayed response arrives during a later attempt. */
+            if (role == ROLE_COORDINATOR &&
+                (association.assigned.Val != myShortAddress.Val ||
+                 MACRxPacket.PayloadLen != 6 + ADDITIONAL_NODE_ID_SIZE ||
+                 MACRxPacket.Payload[4 + ADDITIONAL_NODE_ID_SIZE] != association.parent.v[1] ||
+                 MACRxPacket.Payload[5 + ADDITIONAL_NODE_ID_SIZE] != recovery.token))
+                return;
+            if (role == ROLE_FFD_END_DEVICE &&
+                (!association.assigned.v[0] || association.assigned.v[0] >= 0x80))
+                return;
+            if (!memcmp(myLongAddress, MACRxPacket.SourceAddress, MY_ADDRESS_LENGTH)) return;
+            for (i = 0; i < CONNECTION_SIZE; ++i)
+                if (i != myParent && ConnectionTable[i].status.bits.isValid &&
+                    ConnectionTable[i].status.bits.longAddressValid &&
+                    !memcmp(ConnectionTable[i].Address, MACRxPacket.SourceAddress, MY_ADDRESS_LENGTH))
+                    return;
+        }
+#endif
         memcpy(association.source, MACRxPacket.SourceAddress, MY_ADDRESS_LENGTH);
 #if ADDITIONAL_NODE_ID_SIZE > 0
         memcpy(association.peer, MACRxPacket.Payload + 4, ADDITIONAL_NODE_ID_SIZE);
@@ -573,14 +650,23 @@ static MIWI_ASSOC_STATUS AssociationFinish(MIWI_ASSOC_STATUS status)
     return status;
 }
 
+static BYTE AssociationSlot(void)
+{
+#ifdef NVM_ASYNC_ENABLED
+    if (Recovering()) return myParent;
+#endif
+    return findNextNetworkEntry();
+}
+
 BOOL MiWiPRO_AssociationStart(BYTE index)
 {
-    BYTE request[2 + ADDITIONAL_NODE_ID_SIZE];
+    BYTE request[4 + ADDITIONAL_NODE_ID_SIZE];
+    BYTE length = 2 + ADDITIONAL_NODE_ID_SIZE;
     WORD_VAL unassigned;
     if (activeScan.associating || legacyJoining || MiWiPROStateMachine.bits.memberOfNetwork ||
         MiWiPROStateMachine.bits.searchingForNetwork || directCount ||
         MRF24J40_SpiFaultActive() || !ParentEligible(index) ||
-        findNextNetworkEntry() >= CONNECTION_SIZE) return FALSE;
+        AssociationSlot() >= CONNECTION_SIZE) return FALSE;
 #ifdef ENABLE_INDIRECT_MESSAGE
     if (asyncIndirectActive != 0xFF || asyncIndirectPending != 0xFF) return FALSE;
 #endif
@@ -591,11 +677,23 @@ BOOL MiWiPRO_AssociationStart(BYTE index)
     unassigned.Val = 0xFFFF;
     request[0] = MAC_COMMAND_ASSOCIATION_REQUEST;
     request[1] = MiWiPROCapacityInfo.Val;
+#ifdef NVM_ASYNC_ENABLED
+    association.saving = FALSE;
+    if (Recovering())
+    {
+        if (role == ROLE_FFD_END_DEVICE) request[1] &= ~0x40u;
+        else
+        {
+            request[length++] = myShortAddress.v[1];
+            request[length++] = ++recovery.token;
+        }
+    }
+#endif
 #if ADDITIONAL_NODE_ID_SIZE > 0
     memcpy(request + 2, AdditionalNodeID, ADDITIONAL_NODE_ID_SIZE);
 #endif
     if (!MiMAC_SetAltAddress(unassigned.v, association.pan.v) ||
-        !MRF24J40_StartAssociation(association.parent.v, association.pan, request, sizeof(request)))
+        !MRF24J40_StartAssociation(association.parent.v, association.pan, request, length))
     {
         if (MRF24J40_SpiFaultActive()) MRF24J40_ReleaseTx();
         AssociationFinish(MIWI_ASSOC_FAILED);
@@ -607,10 +705,87 @@ BOOL MiWiPRO_AssociationStart(BYTE index)
     return TRUE;
 }
 
+#ifdef NVM_ASYNC_ENABLED
+/* Prepare a single redo before making a new identity visible to RX or
+ * application code. The table may be completely full during recovery. */
+static BOOL StageMembership(BYTE slot)
+{
+    NVM_JOIN_STATE *state = &association.snapshot;
+    CONNECTION_ENTRY *entry = &association.entry;
+    BYTE parent = association.parent.v[1], old;
+    memset(entry, 0, sizeof(*entry));
+    entry->PANID = association.pan;
+    entry->AltAddress = association.parent;
+    entry->status.Val = 0xBF;
+    memcpy(entry->Address, association.source, MY_ADDRESS_LENGTH);
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    memcpy(entry->PeerInfo, association.peer, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    memset(state, 0, sizeof(*state));
+    memcpy(state->pan, association.pan.v, 2);
+    memcpy(state->address, association.assigned.v, 2);
+    state->channel = currentChannel;
+    state->mode = ConnMode;
+    state->security = security;
+    state->parent = slot;
+    state->role = association.assigned.v[0] ? ROLE_FFD_END_DEVICE : ROLE_COORDINATOR;
+    memset(state->family, 0xFF, sizeof(state->family));
+    if (Recovering() && role == ROLE_COORDINATOR)
+    {
+        old = ConnectionTable[slot].AltAddress.v[1];
+        state->routes = RoutingTable[0] & ~(1u << old);
+        memcpy(state->neighbors, NeighborRoutingTable, sizeof(state->neighbors));
+        state->neighbors[old] = 0;
+        memcpy(state->family, FamilyTree, sizeof(state->family));
+    }
+    if (state->role == ROLE_COORDINATOR)
+        state->family[association.assigned.v[1]] = parent;
+    state->routes |= 1u << parent;
+    return NVMAsyncScheduleJoin(slot, (const BYTE *)entry, state);
+}
+
+static MIWI_ASSOC_STATUS PublishMembership(void)
+{
+    NVM_JOIN_STATE *state = &association.snapshot;
+    BYTE parent = association.parent.v[1];
+    if (NVMAsyncBusy()) return MIWI_ASSOC_BUSY;
+    if (NVMFaultActive()) return AssociationFinish(MIWI_ASSOC_FAILED);
+    myParent = state->parent;
+    myPANID = association.pan;
+    myShortAddress = association.assigned;
+    ConnectionTable[myParent] = association.entry;
+#ifdef ENABLE_SECURITY
+    IncomingFrameCounter[myParent].Val = 0;
+#endif
+    role = state->role;
+    MiWiPROCapacityInfo.bits.Role = role;
+    RoutingTable[0] = state->routes;
+    memcpy(NeighborRoutingTable, state->neighbors, sizeof(state->neighbors));
+    memcpy(FamilyTree, state->family, sizeof(state->family));
+    memset(RouterFailures, 0, sizeof(RouterFailures));
+#ifdef ENABLE_ROUTING_UPDATE
+    RoutingUpdateCounter[parent] = ROUTING_UPDATE_EXPIRATION;
+#else
+    (void)parent;
+#endif
+    MiWiPROStatus.Val = 0;
+    MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
+    backgroundTaskTick = MiWi_TickGet();
+#if defined(ENABLE_TIME_SYNC) && !defined(ENABLE_SLEEP) && defined(ENABLE_INDIRECT_MESSAGE)
+    TimeSyncTick = backgroundTaskTick;
+#endif
+    MiWiPROStateMachine.bits.memberOfNetwork = 1;
+    return AssociationFinish(MIWI_ASSOC_JOINED);
+}
+#endif
+
 MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void)
 {
     BYTE slot, result;
     if (!activeScan.associating) return association.status;
+#ifdef NVM_ASYNC_ENABLED
+    if (association.saving) return PublishMembership();
+#endif
     if (association.transmitting)
     {
         result = MRF24J40_PollTx();
@@ -627,10 +802,18 @@ MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void)
         return MIWI_ASSOC_BUSY;
     }
     if (association.denied) return AssociationFinish(MIWI_ASSOC_DENIED);
-    slot = findNextNetworkEntry();
+#ifdef NVM_ASYNC_ENABLED
+    if (NVMAsyncBusy()) return MIWI_ASSOC_BUSY;
+#endif
+    slot = AssociationSlot();
     if (slot >= CONNECTION_SIZE || !MiMAC_SetAltAddress(association.assigned.v, association.pan.v))
         return AssociationFinish(MIWI_ASSOC_FAILED);
 
+#ifdef NVM_ASYNC_ENABLED
+    if (!StageMembership(slot)) return AssociationFinish(MIWI_ASSOC_FAILED);
+    association.saving = TRUE;
+    return MIWI_ASSOC_BUSY;
+#else
     myParent = slot;
     myPANID.Val = association.pan.Val;
     myShortAddress.Val = association.assigned.Val;
@@ -660,8 +843,225 @@ MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void)
     nvmPutConnectionTableIndex(&ConnectionTable[slot], slot);
 #endif
     return AssociationFinish(MIWI_ASSOC_JOINED);
+#endif
 }
 
+#endif
+
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+/* Reparenting is distinct from allocating a new coordinator ID. The PAN
+ * owns the tree. A relay may accept a child only after the PAN confirms
+ * its existing EUI and prefix. One outstanding request per serving node. */
+#define REPARENT_REQUEST  0xA5
+#define REPARENT_APPROVED 0xA6
+#define REPARENT_LENGTH (4 + MY_ADDRESS_LENGTH)
+enum { RP_IDLE, RP_WAIT_PAN, RP_SAVE_TREE, RP_SAVE_CHILD };
+static struct {
+    BYTE phase, child, parent, token, eui[MY_ADDRESS_LENGTH];
+    MIWI_TICK since;
+    CONNECTION_ENTRY entry;
+    BYTE slot;
+} serving;
+
+static BYTE CoordinatorSlot(BYTE id)
+{
+    BYTE i;
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        if (ConnectionTable[i].status.bits.isValid &&
+            ConnectionTable[i].status.bits.shortAddressValid &&
+            ConnectionTable[i].PANID.Val == myPANID.Val &&
+            ConnectionTable[i].AltAddress.Val == ((WORD)id << 8))
+            return i;
+    return 0xFF;
+}
+
+/* The receiving node also journals the affected slot and its route in
+ * one transaction. Its own upstream slot is independent of the child. */
+static BOOL SaveSubtree(BYTE slot, const CONNECTION_ENTRY *entry, BYTE child, BYTE parent)
+{
+    BYTE i;
+    NVM_JOIN_STATE state;
+    memset(&state, 0, sizeof(state));
+    memcpy(state.pan, myPANID.v, 2);
+    memcpy(state.address, myShortAddress.v, 2);
+    state.channel = currentChannel;
+    state.mode = ConnMode;
+    state.security = security;
+    state.parent = role == ROLE_PAN_COORDINATOR ? 0xFF : myParent;
+    state.role = role;
+    state.routes = RoutingTable[0];
+    memcpy(state.neighbors, NeighborRoutingTable, sizeof(state.neighbors));
+    memcpy(state.family, FamilyTree, sizeof(state.family));
+    state.family[child] = parent;
+    if (myShortAddress.v[1] == parent)
+        state.routes |= 1u << child;
+    else
+    {
+        state.routes &= ~(1u << child);
+        for (i = 0; i < NUM_COORDINATOR; ++i)
+            if (i != parent) state.neighbors[i] &= ~(1u << child);
+        state.neighbors[parent] |= 1u << child;
+    }
+    if (!NVMAsyncScheduleJoin(slot, (const BYTE *)entry, &state)) return FALSE;
+    ConnectionTable[slot] = *entry;
+    FamilyTree[child] = parent;
+    RoutingTable[0] = state.routes;
+    memcpy(NeighborRoutingTable, state.neighbors, sizeof(state.neighbors));
+    RouterFailures[child] = 0;
+    return TRUE;
+}
+
+static void ApproveSubtree(BYTE parent, BYTE child, BYTE token, const BYTE *eui)
+{
+    BYTE slot = CoordinatorSlot(child);
+    if (serving.phase || role != ROLE_PAN_COORDINATOR || NVMAsyncBusy() ||
+        !SafeAncestor(child, parent) || slot >= CONNECTION_SIZE ||
+        (parent && CoordinatorSlot(parent) >= CONNECTION_SIZE) ||
+        !ConnectionTable[slot].status.bits.longAddressValid ||
+        memcmp(ConnectionTable[slot].Address, eui, MY_ADDRESS_LENGTH)) return;
+    serving.entry = ConnectionTable[slot];
+    serving.entry.status.Val = parent ? 0x9D : 0xBF;
+    if (!SaveSubtree(slot, &serving.entry, child, parent)) return;
+    serving.phase = RP_SAVE_TREE;
+    serving.parent = parent;
+    serving.child = child;
+    serving.token = token;
+    memcpy(serving.eui, eui, MY_ADDRESS_LENGTH);
+}
+
+static void RequestSubtree(void)
+{
+    BYTE i, slot, child = MACRxPacket.Payload[2 + ADDITIONAL_NODE_ID_SIZE];
+    BYTE token = MACRxPacket.Payload[3 + ADDITIONAL_NODE_ID_SIZE];
+    WORD_VAL panAddress;
+    if (serving.phase || MiWiPROStateMachine.bits.MiWiPROAckInProgress || ConnMode != ENABLE_ALL_CONN || !child || child >= NUM_COORDINATOR)
+        return;
+    if (role == ROLE_PAN_COORDINATOR)
+    {
+        ApproveSubtree(0, child, token, MACRxPacket.SourceAddress);
+        return;
+    }
+    if (role != ROLE_COORDINATOR || !SafeAncestor(child, myShortAddress.v[1])) return;
+    slot = CoordinatorSlot(child);
+    memcpy(tempLongAddress, MACRxPacket.SourceAddress, MY_ADDRESS_LENGTH);
+    i = SearchForLongAddress();
+    if (slot != i) return;
+    if (slot == 0xFF) slot = findNextNetworkEntry();
+    if (slot >= CONNECTION_SIZE || slot == myParent || !MiApp_CB_AllowConnection(slot))
+        return;
+    serving.slot = slot;
+    serving.child = child;
+    serving.parent = myShortAddress.v[1];
+    serving.token = token;
+    memcpy(serving.eui, tempLongAddress, MY_ADDRESS_LENGTH);
+    memset(&serving.entry, 0, sizeof(serving.entry));
+    serving.entry.PANID = myPANID;
+    serving.entry.AltAddress.v[1] = child;
+    serving.entry.status.Val = 0xBF;
+    memcpy(serving.entry.Address, serving.eui, MY_ADDRESS_LENGTH);
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    memcpy(serving.entry.PeerInfo, MACRxPacket.Payload+2, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    MiApp_FlushTx();
+    MiApp_WriteData(MIWI_PRO_STACK_REPORT_TYPE);
+    MiApp_WriteData(REPARENT_REQUEST);
+    MiApp_WriteData(child);
+    MiApp_WriteData(token);
+    for (i = 0; i < MY_ADDRESS_LENGTH; ++i) MiApp_WriteData(serving.eui[i]);
+    panAddress.Val = 0;
+    serving.since = MiWi_TickGet();
+    if (MiApp_UnicastAddress(panAddress.v, FALSE, security))
+        serving.phase = RP_WAIT_PAN;
+}
+
+static void SubtreeReport(WORD_VAL source, WORD_VAL pan)
+{
+    BYTE *data = MACRxPacket.Payload + MIWI_PRO_HEADER_LEN;
+    BYTE slot = serving.slot;
+    if (MACRxPacket.PayloadLen != MIWI_PRO_HEADER_LEN + REPARENT_LENGTH ||
+        (security && !MACRxPacket.flags.bits.secEn) ||
+        pan.Val != myPANID.Val || source.v[0] || source.v[1] >= NUM_COORDINATOR ||
+        !MiWiPROStateMachine.bits.memberOfNetwork) return;
+    if (data[1] == REPARENT_REQUEST)
+    {
+        if (source.Val) ApproveSubtree(source.v[1], data[2], data[3], data+4);
+        return;
+    }
+    if (source.Val || role != ROLE_COORDINATOR || serving.phase != RP_WAIT_PAN ||
+        serving.child != data[2] || serving.token != data[3] ||
+        memcmp(serving.eui, data+4, MY_ADDRESS_LENGTH) ||
+        MiWi_TickGetDiff(MiWi_TickGet(), serving.since) >= ONE_SECOND ||
+        slot >= CONNECTION_SIZE || slot == myParent || NVMAsyncBusy()) return;
+    if (ConnectionTable[slot].status.bits.isValid &&
+        (ConnectionTable[slot].AltAddress.Val != serving.entry.AltAddress.Val ||
+         memcmp(ConnectionTable[slot].Address, serving.eui, MY_ADDRESS_LENGTH))) return;
+    if (!SaveSubtree(slot, &serving.entry, serving.child, serving.parent)) return;
+#ifdef ENABLE_SECURITY
+    IncomingFrameCounter[slot].Val = 0;
+#endif
+    serving.phase = RP_SAVE_CHILD;
+}
+
+static void SubtreeTask(void)
+{
+    BYTE slot, reply[REPARENT_LENGTH];
+    if (!serving.phase) return;
+    if (serving.phase == RP_WAIT_PAN)
+    {
+        if (MiWi_TickGetDiff(MiWi_TickGet(), serving.since) >= ONE_SECOND)
+            serving.phase = RP_IDLE;
+        return;
+    }
+    if (NVMAsyncBusy()) return;
+    if (NVMFaultActive() || !MiWiPROStateMachine.bits.memberOfNetwork ||
+        FamilyTree[serving.child] != serving.parent)
+    {
+        serving.phase = RP_IDLE;
+        return;
+    }
+    if (serving.phase == RP_SAVE_TREE)
+    {
+        MiWiPROStatus.bits.COMM_FAMILY_TREE = FAMILY_TREE_BROADCAST;
+        backgroundTaskTick = MiWi_TickGet();
+        if (serving.parent)
+        {
+            slot = CoordinatorSlot(serving.parent);
+            reply[0] = MIWI_PRO_STACK_REPORT_TYPE;
+            reply[1] = REPARENT_APPROVED;
+            reply[2] = serving.child;
+            reply[3] = serving.token;
+            memcpy(reply+4, serving.eui, MY_ADDRESS_LENGTH);
+            if (slot < CONNECTION_SIZE)
+                (void)MiWiPRO_QueueUnicast(slot, security, reply, sizeof(reply));
+            serving.phase = RP_IDLE;
+            return;
+        }
+    }
+    /* Direct PAN or approved relay. The child retries a lost response. */
+    if (directCount || MiWiPROStateMachine.bits.MiWiPROAckInProgress) return;
+#ifdef ENABLE_INDIRECT_MESSAGE
+    if (asyncIndirectActive != 0xFF || asyncIndirectPending != 0xFF) return;
+#endif
+    serving.phase = RP_IDLE;
+    slot = CoordinatorSlot(serving.child);
+    if (slot >= CONNECTION_SIZE ||
+        memcmp(ConnectionTable[slot].Address, serving.eui, MY_ADDRESS_LENGTH)) return;
+#ifdef ENABLE_ROUTING_UPDATE
+    RoutingUpdateCounter[serving.child] = ROUTING_UPDATE_EXPIRATION;
+#endif
+    MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
+    TxBuffer[0] = MAC_COMMAND_ASSOCIATION_RESPONSE;
+    TxBuffer[1] = 0;
+    TxBuffer[2] = serving.child;
+    TxBuffer[3] = ASSOCIATION_SUCCESSFUL;
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    memcpy(TxBuffer+4, AdditionalNodeID, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    TxBuffer[4 + ADDITIONAL_NODE_ID_SIZE] = serving.parent;
+    TxBuffer[5 + ADDITIONAL_NODE_ID_SIZE] = serving.token;
+    TxData = 6 + ADDITIONAL_NODE_ID_SIZE;
+    SendMACPacket(myPANID.v, serving.eui, PACKET_TYPE_COMMAND, 0);
+}
 #endif
 
     /*********************************************************************
@@ -688,6 +1088,9 @@ MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void)
          * Even under heavy RF traffic, pending persistence can progress. */
         #if defined(NVM_ASYNC_ENABLED)
             NVMAsyncTask();
+#ifdef MIWI_PRO_ASYNC_TX
+            SubtreeTask();
+#endif
         #endif
 
         /* Never claim another MAC bank while the application owns one. */
@@ -761,7 +1164,7 @@ HANDLE_DATA_PACKET:
                             }
                         #endif
                         
-                        if( MACRxPacket.PayloadLen < 10 )
+                        if( MACRxPacket.PayloadLen < MIWI_PRO_HEADER_LEN + 1 )
                         {
                             break;
                         }
@@ -990,6 +1393,7 @@ ThisPacketIsForMe:
     						//if the packet is a MiWi PRO stack packet 
                             if(MACRxPacket.Payload[MIWI_PRO_HEADER_LEN] == MIWI_PRO_STACK_REPORT_TYPE)
                             {
+                                if (MACRxPacket.PayloadLen < MIWI_PRO_HEADER_LEN + 2) break;
                                 if( MACRxPacket.Payload[MIWI_PRO_HEADER_LEN+1] != ACK_REPORT_TYPE)
                                 {
                                     //determine which stack report it was
@@ -1281,6 +1685,13 @@ ThisPacketIsForMe:
                                                 break;
                                                 
                                                 
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+                                            case REPARENT_REQUEST:
+                                            case REPARENT_APPROVED:
+                                                if (destShortAddress.Val == myShortAddress.Val)
+                                                    SubtreeReport(sourceShortAddress, sourcePANID);
+                                                break;
+#endif
                                             case COORDINATOR_REPORT:
                                                 {
                                                     if( role == ROLE_PAN_COORDINATOR )
@@ -1567,8 +1978,20 @@ ASSIGN_COORDINATOR_SHORT_ADDRESS:
                                                 
                                             case FAMILY_TREE_REPORT:
                                                 {
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+                                                    /* Only association can move the local upstream edge.
+                                                     * Late broadcasts must not roll back a committed join. */
+                                                    if (role == ROLE_PAN_COORDINATOR ||
+                                                        MACRxPacket.PayloadLen < MIWI_PRO_HEADER_LEN+2+NUM_COORDINATOR)
+                                                        break;
+#endif
                                                     for(i = 0; i < NUM_COORDINATOR; i++)
                                                     {
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+                                                        if (role == ROLE_COORDINATOR && i == myShortAddress.v[1] &&
+                                                            myParent < CONNECTION_SIZE && ConnectionTable[myParent].status.bits.isValid)
+                                                            continue;
+#endif
                                                         FamilyTree[i] = MACRxPacket.Payload[MIWI_PRO_HEADER_LEN+2+i];
                                                     } 
                                                     
@@ -2082,7 +2505,11 @@ ASSIGN_COORDINATOR_SHORT_ADDRESS:
                                 {
                                     /* Keep closed networks and repeated beacons from
                                      * exhausting the bounded commissioning list. */
-                                    if (!MACRxPacket.altSourceAddress || CapacityByte.bits.ConnMode != ENABLE_ALL_CONN ||
+                                    if (
+#if defined(NVM_ASYNC_ENABLED)
+                                        (Recovering() && !RejoinCandidate(tempPANID.Val, tempShortAddress.v[1])) ||
+#endif
+                                        !MACRxPacket.altSourceAddress || CapacityByte.bits.ConnMode != ENABLE_ALL_CONN ||
                                         CapacityByte.bits.Security != MiWiPROCapacityInfo.bits.Security ||
                                         tempPANID.Val == 0xFFFF || tempShortAddress.v[0] ||
                                         tempShortAddress.v[1] >= NUM_COORDINATOR ||
@@ -2166,6 +2593,18 @@ HANDLE_COMMAND_PACKET:
                                     break;
                                 }
                     
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+                                if (!MACRxPacket.flags.bits.sourcePrsnt || MACRxPacket.altSourceAddress ||
+                                    !MACRxPacket.SourceAddress ||
+                                    MACRxPacket.PayloadLen < 2 + ADDITIONAL_NODE_ID_SIZE) break;
+                                if (MACRxPacket.PayloadLen == 4 + ADDITIONAL_NODE_ID_SIZE &&
+                                    (MACRxPacket.Payload[1] & 0x40))
+                                {
+                                    RequestSubtree();
+                                    break;
+                                }
+                                if (MACRxPacket.PayloadLen != 2 + ADDITIONAL_NODE_ID_SIZE) break;
+#endif
                                 //get the long address of the device
                                 for(i = 0; i < MY_ADDRESS_LENGTH; i++)
                                 {
@@ -2360,7 +2799,8 @@ HANDLE_COMMAND_PACKET:
                                 }    
  
     
-START_ASSOCIATION_RESPONSE:                       
+START_ASSOCIATION_RESPONSE:
+                                if (handle >= CONNECTION_SIZE) break;
                                 //send back the asociation response
                                 TxBuffer[0] = MAC_COMMAND_ASSOCIATION_RESPONSE;
                                 TxBuffer[1] = tempShortAddress.v[0];
@@ -2825,8 +3265,13 @@ START_ASSOCIATION_RESPONSE:
             }   
         }   
 
+#if defined(NVM_ASYNC_ENABLED) && defined(MIWI_PRO_ASYNC_TX)
+        /* Do not transmit stale routes or persist the old tree while the
+         * foreground association owns the MAC and the EEPROM snapshot. */
+        if (Recovering() || activeScan.associating) return;
+#endif
         t1 = MiWi_TickGet();
-        
+
         //if there really isn't anything going on 
         #if defined(NWK_ROLE_COORDINATOR) && defined(ENABLE_INDIRECT_MESSAGE)
             // check indirect message periodically. If an indirect message is not acquired within
@@ -5094,6 +5539,10 @@ EndOfSearchLoop:
         activeScan.status = MIWI_SCAN_IDLE;
         activeScan.associating = legacyJoining = FALSE;
         association.status = MIWI_ASSOC_IDLE;
+#ifdef NVM_ASYNC_ENABLED
+            memset(&recovery, 0, sizeof(recovery));
+        serving.phase = RP_IDLE;
+#endif
         directHead = directTail = directCount = directState = 0;
         macOldest = macCount = 0;
         macDrops = 0;
@@ -5162,6 +5611,25 @@ EndOfSearchLoop:
                     nvmGetNeighborRoutingTable(NeighborRoutingTable);
                     nvmGetFamilyTree(FamilyTree);
                     nvmGetRole(&role);
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+                    if (role == ROLE_PAN_COORDINATOR)
+                        myParent = 0xFF;
+                    else if (myParent < CONNECTION_SIZE && myShortAddress.v[1] < NUM_COORDINATOR &&
+                             ConnectionTable[myParent].status.bits.isValid &&
+                             ConnectionTable[myParent].status.bits.shortAddressValid &&
+                             ConnectionTable[myParent].PANID.Val == myPANID.Val &&
+                             !ConnectionTable[myParent].AltAddress.v[0] &&
+                             ConnectionTable[myParent].AltAddress.v[1] < NUM_COORDINATOR)
+                    {
+                        BYTE parent = ConnectionTable[myParent].AltAddress.v[1];
+                        /* A cut just after journal commit can precede the
+                         * first routing advertisement. Resume it on boot. */
+                        RoutingTable[0] |= 1u << parent;
+                        if (role == ROLE_COORDINATOR)
+                            FamilyTree[myShortAddress.v[1]] = parent;
+                        MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
+                    }
+#endif
                 #endif
 //                Printf("Channel:");
 //                PrintDec(currentChannel);
@@ -5574,6 +6042,112 @@ MIWI_SCAN_STATUS MiWiPRO_ScanTask(BYTE *count)
     MiWiPROStateMachine.bits.searchingForNetwork = 1;
     return MIWI_SCAN_BUSY;
 }
+
+#endif
+
+#ifdef MIWI_PRO_ASYNC_TX
+#ifdef NVM_ASYNC_ENABLED
+/* One scan on the commissioned channel per round. Keep the old table
+ * until a replacement is durable. Between rounds, service the subtree. */
+static MIWI_REJOIN_STATUS RejoinWait(void)
+{
+    BYTE i;
+    DWORD seed, window;
+    recovery.since = MiWi_TickGet();
+    seed = recovery.since.Val;
+    for (i = 0; i < MY_ADDRESS_LENGTH; ++i)
+        seed = (seed ^ myLongAddress[i]) * 16777619UL;
+    window = (DWORD)ONE_SECOND << recovery.exponent;
+    recovery.delay = window + seed % (window / 2u + 1u);
+    if (recovery.exponent < 4) ++recovery.exponent;
+    recovery.status = MIWI_REJOIN_WAIT;
+    return recovery.status;
+}
+
+static BOOL RejoinEligible(void)
+{
+    return (role == ROLE_FFD_END_DEVICE || role == ROLE_COORDINATOR) &&
+        MiWiPROStateMachine.bits.memberOfNetwork && myShortAddress.Val &&
+        myShortAddress.v[1] < NUM_COORDINATOR &&
+        ((role == ROLE_COORDINATOR) == (myShortAddress.v[0] == 0)) &&
+        currentChannel < 32 && (FULL_CHANNEL_MAP & ((DWORD)1 << currentChannel)) &&
+        myPANID.Val != 0xFFFF && myParent < CONNECTION_SIZE &&
+        ConnectionTable[myParent].status.bits.isValid &&
+        ConnectionTable[myParent].status.bits.shortAddressValid &&
+        ConnectionTable[myParent].PANID.Val == myPANID.Val &&
+        ConnectionTable[myParent].AltAddress.Val != myShortAddress.Val &&
+        !ConnectionTable[myParent].AltAddress.v[0] &&
+        ConnectionTable[myParent].AltAddress.v[1] < NUM_COORDINATOR;
+}
+
+MIWI_REJOIN_STATUS MiWiPRO_RejoinTask(BOOL parentLost)
+{
+    MIWI_SCAN_STATUS scan;
+    MIWI_ASSOC_STATUS result;
+    if (!Recovering())
+    {
+        if (!parentLost || !RejoinEligible())
+        {
+            recovery.exponent = 0;
+            return recovery.status = MIWI_REJOIN_IDLE;
+        }
+        if (NVMFaultActive()) return MIWI_REJOIN_FAULT;
+        if (recovery.status != MIWI_REJOIN_WAIT) return RejoinWait();
+        if (MiWi_TickGetDiff(MiWi_TickGet(), recovery.since) < recovery.delay ||
+            serving.phase || NVMAsyncBusy() || MRF24J40_SpiFaultActive() ||
+            MiWiPROStateMachine.bits.RxHasUserData ||
+            MiWiPROStateMachine.bits.MiWiPROAckInProgress)
+            return MIWI_REJOIN_WAIT;
+        MiWiPROStateMachine.bits.memberOfNetwork = 0;
+        if (!MiWiPRO_ScanStart(9, (DWORD)1 << currentChannel))
+        {
+            MiWiPROStateMachine.bits.memberOfNetwork = 1;
+            return MIWI_REJOIN_WAIT;
+        }
+        recovery.joining = FALSE;
+        recovery.choice = 0xFF;
+        return recovery.status = MIWI_REJOIN_BUSY;
+    }
+
+    if (MiApp_MessageAvailable()) MiApp_DiscardMessage();
+    if (recovery.joining)
+    {
+        result = MiWiPRO_AssociationTask();
+        if (result == MIWI_ASSOC_BUSY) return MIWI_REJOIN_BUSY;
+        if (NVMFaultActive()) return MIWI_REJOIN_FAULT;
+        if (result == MIWI_ASSOC_JOINED)
+        {
+            recovery.exponent = 0;
+            recovery.status = MIWI_REJOIN_IDLE;
+            return MIWI_REJOIN_DONE;
+        }
+        recovery.joining = FALSE;
+    }
+    scan = MiWiPRO_ScanTask(NULL);
+    if (scan == MIWI_SCAN_BUSY) return MIWI_REJOIN_BUSY;
+    if (scan == MIWI_SCAN_DONE && !MRF24J40_SpiFaultActive())
+    {
+        recovery.choice = MiWiPRO_SelectParent(myPANID.Val, recovery.choice);
+        if (recovery.choice != 0xFF)
+        {
+            recovery.joining = MiWiPRO_AssociationStart(recovery.choice);
+            return MIWI_REJOIN_BUSY;
+        }
+    }
+    /* A failed radio restore cannot authorize old-network traffic. */
+    if (MRF24J40_SpiFaultActive() || !MiMAC_SetAltAddress(myShortAddress.v, myPANID.v))
+        return MIWI_REJOIN_BUSY;
+    activeScan.status = MIWI_SCAN_IDLE;
+    MiWiPROStateMachine.bits.memberOfNetwork = 1;
+    return RejoinWait();
+}
+#else
+MIWI_REJOIN_STATUS MiWiPRO_RejoinTask(BOOL parentLost)
+{
+    (void)parentLost;
+    return MIWI_REJOIN_IDLE;
+}
+#endif
 #endif
 
 /************************************************************************************

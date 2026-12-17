@@ -464,6 +464,41 @@ void main(void)
         }
 #endif
 
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+        if (networkJoined)
+        {
+            MIWI_REJOIN_STATUS rejoin;
+            APP_ReportGetStats(&reports);
+            rejoin = MiWiPRO_RejoinTask(reports.consecutive >= APP_PARENT_LIMIT);
+            if (rejoin == MIWI_REJOIN_FAULT)
+            {
+                LCDDisplay((char *)"Rejoin NVM fault", 0, 0);
+                state = APP_STATE_EXIT;
+                continue;
+            }
+            if (rejoin == MIWI_REJOIN_BUSY)
+            {
+                APP_RX_DiagnosticsTask();
+                continue;
+            }
+            if (rejoin == MIWI_REJOIN_DONE)
+            {
+                /* Drop copied packets addressed to the previous membership.
+                 * Samples are independently keyed by peer and survive a
+                 * coordinator reparent when their identities still match. */
+                appRxHead = appRxTail = appRxCount = 0;
+                APP_ReportRejoined();
+                reportWarning = 0;
+                nodeInfoShown = FALSE;
+                lastView = 0xFF;
+                myChannel = currentChannel;
+                LCDDisplay((char *)"Network rejoined", 0, 0);
+                connectionWait = MiWi_TickGet();
+                state = APP_STATE_WAIT_FOR_CONNECTION;
+                continue;
+            }
+        }
+#endif
         if (networkJoined && state != APP_STATE_TEMP_DEMO)
             (void)APP_PacketDispatchTask(
                 (state == APP_STATE_NODE_INFO || state == APP_STATE_WAIT_FOR_CONNECTION) ?
@@ -520,6 +555,7 @@ void main(void)
 				if(useStoredNetwork) {
 #if defined(__PIC32MX__) && defined(MRF24J40)
                     APP_ReportReset();
+                    myChannel = currentChannel;
                     reportWarning = 0;
 #endif
 					LCDDisplay((char *)"Network Restored!", 0, 0);
@@ -548,6 +584,7 @@ void main(void)
 				{
 #if defined(__PIC32MX__) && defined(MRF24J40)
                     APP_ReportReset();
+                    myChannel = currentChannel;
                     reportWarning = 0;
 #endif
 					networkJoined = TRUE;
@@ -803,6 +840,9 @@ static BOOL App_NetworkSetup(void)
         APP_RX_DiagnosticsTask();
         if (result == MIWI_ASSOC_BUSY) return FALSE;
         joiningParent = FALSE;
+#if defined(NVM_ASYNC_ENABLED)
+        if (NVMFaultActive()) return FALSE;
+#endif
         if (result != MIWI_ASSOC_JOINED) goto join_failed;
         LCDDisplay((char *)"Joined Network", 0, 0);
         MiApp_FlushTx();

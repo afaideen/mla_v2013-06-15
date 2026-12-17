@@ -136,6 +136,11 @@ int main(void)
     outcome=MIWI_NET_MAC_FAILED;ticks+=20000;APP_ReportTask();
     ConnectionTable[2].AltAddress.Val=0x200;ticks+=20000;APP_ReportTask();
     APP_ReportGetStats(&stats);assert(stats.consecutive==1);
+    APP_ReportRejoined();APP_ReportGetStats(&stats);
+    assert(!stats.consecutive && stats.failed && stats.failedStreak==APP_PARENT_LIMIT);
+    APP_ReportGetDiagnostics(&diag);assert(diag.parentNoAck);
+    success=1;ticks+=1000;APP_ReportTask();APP_ReportGetStats(&stats);
+    assert(!stats.failedStreak && stats.recovered==1);
     APP_ReportReset();APP_ReportGetStats(&stats);
     APP_ReportGetDiagnostics(&diag);assert(!diag.parentNoAck && !diag.hardwareRetries);
     assert(!stats.consecutive && !stats.sent && !stats.failed);

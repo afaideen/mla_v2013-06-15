@@ -14,6 +14,13 @@
  * Completion includes durable journal commit, home replay and journal clear.
  * Retry later when busy. The synchronous API is an ordering barrier. */
 BOOL NVMAsyncSchedule(const BYTE *source, WORD addr, WORD count);
+/* Phase 22 scalar layout, bytes 80..109. Preserve the actual EEPROM
+ * security counter (84..87), even when the caller's snapshot is older. */
+typedef struct {
+    BYTE pan[2], channel, mode, reservedCounter[4], address[2], parent, security;
+    BYTE routes, neighbors[8], family[8], role;
+} NVM_JOIN_STATE;
+BOOL NVMAsyncScheduleJoin(BYTE slot, const BYTE *entry, const NVM_JOIN_STATE *state);
 BOOL NVMAsyncBusy(void);
 void NVMAsyncTask(void);
 void NVMAsyncFlush(void);

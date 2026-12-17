@@ -333,6 +333,11 @@
         #define NVM_JOURNAL_HEADER 176
         #define NVM_JOURNAL_PREFIX 64
         #define NVM_JOURNAL_RESET 0xFF
+        /* High address bit tags a split redo. Two aligned table pages
+         * cover any 14-byte parent slot, followed by both scalar pages. */
+        #define NVM_JOIN_FLAG 0x80
+        #define NVM_JOIN_HALF 32
+        #define NVM_ENTRY_BYTES 14
         static const BYTE nvmFormatMarker[10] = {0x4D,0x49,0x57,0x49,0x32,0x32,0x01,0xA5,0x5A,0xC3};
         static BYTE nvmJournalData[NVM_HOME_SIZE];
         static BYTE nvmJournalHeader[NVM_PAGE_SIZE];
@@ -429,6 +434,7 @@
         {
             WORD addr, count, prefix, i, homeCount;
             BYTE marker[10];
+            BOOL split = FALSE;
             nvmJournalReady = FALSE;
             if (!NVMRawRead(nvmJournalHeader, NVM_JOURNAL_HEADER, NVM_PAGE_SIZE))
                 return FALSE;
@@ -443,7 +449,15 @@
                 }
                 else
                 {
-                    if (!NVMJournalRange(addr,count) || (addr & (NVM_PAGE_SIZE-1)) ||
+                    if (addr & NVM_JOIN_FLAG)
+                    {
+                        split = TRUE;
+                        addr &= ~NVM_JOIN_FLAG;
+                        if (count != 2*NVM_JOIN_HALF || addr > NVM_SCALAR_BASE-NVM_JOIN_HALF ||
+                            (addr & (NVM_PAGE_SIZE-1)))
+                            return NVMFail(NVM_FAULT_JOURNAL);
+                    }
+                    else if (!NVMJournalRange(addr,count) || (addr & (NVM_PAGE_SIZE-1)) ||
                         count > NVM_TABLE_SIZE ||
                         ((count & (NVM_PAGE_SIZE-1)) && addr+count != NVM_TABLE_SIZE))
                         return NVMFail(NVM_FAULT_JOURNAL);
@@ -456,7 +470,9 @@
                 }
                 if (NVMJournalGet32(nvmJournalHeader+10) != NVMJournalCRC(nvmJournalData,count))
                     return NVMFail(NVM_FAULT_JOURNAL);
-                if (!NVMRawWrite(nvmJournalData,addr,homeCount) ||
+                if (split && !NVMRawWrite(nvmJournalData+NVM_JOIN_HALF,NVM_SCALAR_BASE,NVM_JOIN_HALF))
+                    return FALSE;
+                if (!NVMRawWrite(nvmJournalData,addr,split ? NVM_JOIN_HALF : homeCount) ||
                     !NVMRawWrite(nvmJournalClear,NVM_JOURNAL_HEADER,NVM_PAGE_SIZE))
                     return FALSE;
                 ++nvmJournalRecovered;
@@ -478,13 +494,13 @@
         enum { NVM_ASYNC_IDLE, NVM_ASYNC_WAIT_READY, NVM_ASYNC_PREPARE,
                NVM_ASYNC_WREN, NVM_ASYNC_CHECK_WEL, NVM_ASYNC_WRITE,
                NVM_ASYNC_WAIT_PAGE, NVM_ASYNC_VERIFY };
-        enum { NVM_STAGE_PAYLOAD, NVM_STAGE_COMMIT, NVM_STAGE_HOME, NVM_STAGE_CLEAR };
+        enum { NVM_STAGE_PAYLOAD, NVM_STAGE_COMMIT, NVM_STAGE_HOME, NVM_STAGE_SCALARS, NVM_STAGE_CLEAR };
         static BYTE nvmAsyncState, nvmJournalStage;
         static BYTE nvmAsyncData[NVM_HOME_SIZE];
         static WORD nvmRequestAddr, nvmRequestCount, nvmHomeAddr, nvmHomeCount, nvmPrepareOffset, nvmRedoCount;
         static WORD nvmAsyncAddr, nvmAsyncRemaining, nvmAsyncOffset, nvmAsyncChunk;
         static const BYTE *nvmAsyncBuffer;
-        static BOOL nvmAsyncPublic;
+        static BOOL nvmAsyncPublic, nvmSplitJoin;
         static DWORD nvmAsyncWaitStart;
         volatile DWORD nvmAsyncAccepted, nvmAsyncCompleted, nvmAsyncRejected, nvmAsyncFailed;
         volatile DWORD nvmAsyncBusyPolls, nvmAsyncPages, nvmAsyncFlushes;
@@ -506,6 +522,7 @@
             if (nvmHomeAddr < NVM_TABLE_SIZE && nvmHomeAddr+nvmHomeCount > NVM_TABLE_SIZE)
                 nvmRedoCount = NVM_TABLE_SIZE-nvmHomeAddr;
             nvmPrepareOffset = 0;
+            nvmSplitJoin = FALSE;
             nvmAsyncPublic = publicJob;
             nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
             nvmAsyncState = NVM_ASYNC_WAIT_READY;
@@ -520,6 +537,19 @@
                 return FALSE;
             }
             ++nvmAsyncAccepted;
+            return TRUE;
+        }
+
+        BOOL NVMAsyncScheduleJoin(BYTE slot, const BYTE *entry, const NVM_JOIN_STATE *state)
+        {
+            WORD i;
+            if (!state || sizeof(*state) != 30 || slot >= NVM_TABLE_SIZE/NVM_ENTRY_BYTES ||
+                !NVMAsyncSchedule(entry, slot*NVM_ENTRY_BYTES, NVM_ENTRY_BYTES))
+                return FALSE;
+            for (i = 0; i < sizeof(*state); ++i)
+                nvmAsyncData[NVM_JOIN_HALF+i] = ((const BYTE *)state)[i];
+            nvmSplitJoin = TRUE;
+            nvmHomeCount = nvmRedoCount = 2*NVM_JOIN_HALF;
             return TRUE;
         }
 
@@ -551,7 +581,9 @@
                         NVM_ASYNC_PREPARE : NVM_ASYNC_VERIFY;
                     break;
                 case NVM_ASYNC_PREPARE:
-                    if (!NVMReadPage(nvmHomeAddr+nvmPrepareOffset, NVM_PAGE_SIZE))
+                    if (!NVMReadPage((nvmSplitJoin && nvmPrepareOffset >= NVM_JOIN_HALF) ?
+                        NVM_SCALAR_BASE+nvmPrepareOffset-NVM_JOIN_HALF :
+                        nvmHomeAddr+nvmPrepareOffset, NVM_PAGE_SIZE))
                         goto failed;
                     for (i = 0; i < NVM_PAGE_SIZE; ++i)
                         nvmJournalData[nvmPrepareOffset+i] = nvmReadBuffer[i];
@@ -562,7 +594,13 @@
                             nvmJournalData[nvmRequestAddr-nvmHomeAddr+i] = nvmAsyncData[i];
                         if (nvmRedoCount != nvmHomeCount)
                             NVMJournalMarker(nvmJournalData+nvmRedoCount);
-                        NVMJournalMakeHeader(nvmHomeAddr, nvmRedoCount);
+                        if (nvmSplitJoin)
+                        {
+                            for (i = 0; i < sizeof(NVM_JOIN_STATE); ++i)
+                                if (i < 4 || i >= 8)
+                                    nvmJournalData[NVM_JOIN_HALF+i] = nvmAsyncData[NVM_JOIN_HALF+i];
+                        }
+                        NVMJournalMakeHeader(nvmHomeAddr | (nvmSplitJoin ? NVM_JOIN_FLAG : 0), nvmRedoCount);
                         NVMJournalStage(NVM_STAGE_PAYLOAD, nvmJournalData,
                             NVM_JOURNAL_PAYLOAD, nvmRedoCount > NVM_JOURNAL_PREFIX ?
                             NVM_JOURNAL_PREFIX : nvmRedoCount);
@@ -596,8 +634,12 @@
                         NVMJournalStage(NVM_STAGE_COMMIT, nvmJournalHeader,
                                         NVM_JOURNAL_HEADER, NVM_PAGE_SIZE);
                     else if (nvmJournalStage == NVM_STAGE_COMMIT)
-                        NVMJournalStage(NVM_STAGE_HOME, nvmJournalData, nvmHomeAddr, nvmHomeCount);
-                    else if (nvmJournalStage == NVM_STAGE_HOME)
+                        NVMJournalStage(NVM_STAGE_HOME, nvmJournalData, nvmHomeAddr,
+                                        nvmSplitJoin ? NVM_JOIN_HALF : nvmHomeCount);
+                    else if (nvmJournalStage == NVM_STAGE_HOME && nvmSplitJoin)
+                        NVMJournalStage(NVM_STAGE_SCALARS, nvmJournalData+NVM_JOIN_HALF,
+                                        NVM_SCALAR_BASE, NVM_JOIN_HALF);
+                    else if (nvmJournalStage == NVM_STAGE_HOME || nvmJournalStage == NVM_STAGE_SCALARS)
                         NVMJournalStage(NVM_STAGE_CLEAR, nvmJournalClear,
                                         NVM_JOURNAL_HEADER, NVM_PAGE_SIZE);
                     else

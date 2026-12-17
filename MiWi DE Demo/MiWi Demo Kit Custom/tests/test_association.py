@@ -10,7 +10,7 @@ c = (stack / "MiWiPRO.c").read_text()
 radio = (root / "Transceivers/MRF24J40/MRF24J40.c").read_text()
 types = h[h.index("typedef enum", h.index("/* Foreground, unassociated")):h.index("/* Current channel only")]
 driver = radio[radio.index("    BOOL MRF24J40_StartAssociation"):radio.index("    /* Same frame as SendMACPacket")]
-join = c[c.index("static BOOL legacyJoining;"):c.index("\n#endif\n\n    /****", c.index("return AssociationFinish(MIWI_ASSOC_JOINED)"))]
+join = c[c.index("static BOOL legacyJoining;"):c.index("\n#endif\n\n#if defined(MIWI_PRO_ASYNC_TX)", c.index("return AssociationFinish(MIWI_ASSOC_JOINED)"))]
 stubs = r"""
 #include <stdint.h>
 #include <string.h>

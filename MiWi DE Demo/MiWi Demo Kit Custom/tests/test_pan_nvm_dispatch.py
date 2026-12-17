@@ -20,7 +20,7 @@ typedef unsigned char BYTE;
 typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef struct { WORD Val; BYTE v[2]; } VAL;
-typedef struct { VAL AltAddress; } CONNECTION_ENTRY;
+typedef struct { VAL AltAddress; struct { struct { BYTE isValid; } bits; } status; } CONNECTION_ENTRY;
 #define ROLE_PAN_COORDINATOR 0
 #define ROLE_COORDINATOR 1
 #define NUM_COORDINATOR 8

@@ -47,6 +47,7 @@
 #include "GenericTypeDefs.h"
 #include "definitions.h"
 #include "NVM.h"
+#include "WirelessProtocols/NVMAsync.h"
 #if defined(__PIC32MX__) && defined(MRF24J40)
 #include "Transceivers/MRF24J40/MRF24J40.h"
 #endif
@@ -503,6 +504,18 @@ void APP_ReportReset(void)
 #endif
 }
 
+/* Keep the lifetime counters. Only the first successful report confirms
+ * end-to-end recovery and clears failedStreak. */
+void APP_ReportRejoined(void)
+{
+    reportStats.consecutive = 0;
+#ifdef MIWI_PRO_ASYNC_TX
+    reportDeferred = FALSE;
+    lastReport = MiWi_TickGet();
+    reportDelay = ONE_SECOND;
+#endif
+}
+
 void APP_ReportGetStats(APP_REPORT_STATS *out)
 {
     if (out != NULL)
@@ -744,6 +757,11 @@ void TempDemo(void)
 #if defined(__PIC32MX__) && defined(MRF24J40)
         if (!exitPending && event != APP_PACKET_EVENT_EXIT)
             APP_ReportTask();
+#if defined(MIWI_PRO_ASYNC_TX) && defined(NVM_ASYNC_ENABLED)
+        /* Return radio ownership to the outer foreground loop. */
+        if (!exitPending && reportStats.consecutive >= APP_PARENT_LIMIT)
+            return;
+#endif
 #endif
         if (exitPending)
         {
