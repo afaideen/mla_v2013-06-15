@@ -15,11 +15,21 @@ PIC32MX / Wireless Eval Board / hardware SPI / MRF24J40 / EEPROM_SHARE_SPI only.
 The shared EEPROM transaction declarations live in `WirelessProtocols/MSPI_EEPROM.h`, with a unique independent include guard. Both NVM.c and MSPI.c include it directly. The host test includes the actual production header with `_SPI_H_` already defined and includes the header twice; this models the observed missing-type build issue without changing the legacy SPI header or the EEPROM transaction logic. The C32 target build must still be checked.
 
 ## Limits and next stages
-The legacy synchronous NVM API, SPIPut/SPIGet hardware polling, and WIP polling are still unbounded on faults. Full cooperative EEPROM task, timeout/error propagation (including frame-counter persistence), MAC_EEProm.c and BSP SPIEEPROM.c paths, and full shared-bus audit are deferred. The guard is not a lock usable across ISR or other SPI users. Radio IRQs can run during WIP but foreground protocol/application queue draining waits until NVM returns; this can still cause queue pressure. No changes to EEPROM allocation, factory EUI addresses or persistence policy. No target compile or on-board results are claimed.
+The legacy synchronous NVM API, SPIPut/SPIGet hardware polling, and WIP polling are still unbounded on faults. The cooperative engine covers only the four pre-existing deferred PAN table saves (family tree, routing, neighbor, connection). Immediate writes, startup, join, security frame-counter checkpoint, and non-PAN operations remain synchronous. Timeout/error propagation, MAC_EEProm.c and BSP SPIEEPROM.c path protection, and full shared-bus audit are deferred. The guard is not a lock usable across ISR or other SPI users. Radio IRQs and foreground protocol/application processing can progress during normal deferred WIP. A synchronous NVM operation drains older queued writes first to maintain order; it can still stall foreground processing on those exceptional paths. No changes to EEPROM allocation, factory EUI addresses or persistence policy. No target compile or on-board results are claimed.
+
+## Phase 16.4 cooperative network persistence
+- One owned snapshot of at most 256 bytes, covering the four existing deferred PAN network-table save flags. No pointer to mutable protocol RAM escapes scheduling. Reject busy, zero-length and out-of-range requests, including ranges that touch the factory EUI region (0xFA and higher).
+- MiWiPROTasks calls NVMAsyncTask once at entry. Each active pass executes at most one RDSR, WREN or page WRITE command, with a bounded 10-us CS-high margin outside the radio interrupt mask. Busy EEPROM status returns immediately to foreground, rather than looping.
+- Dirty flags are cleared only when a snapshot is accepted. If a flag is raised again during an outstanding write, the latest table can be scheduled when the slot becomes idle. Acceptance is not persistence; nvmAsyncCompleted increments only after final WIP clears (not after readback).
+- Immediate NVMRead/NVMWrite drain any previously accepted snapshot first. NVMInit, protocol reinitialization and sleep also drain accepted work. This preserves ordering and the legacy synchronous security-counter contract; those paths can still block. Pending dirty flags not yet accepted retain the original network-freezer scheduling semantics; power-fail atomicity is unchanged.
+- Diagnostic counters: nvmAsyncAccepted / nvmAsyncCompleted / nvmAsyncRejected / nvmAsyncBusyPolls / nvmAsyncPages / nvmAsyncFlushes. No false completion on a permanently busy EEPROM, but legacy SPI byte polling and synchronous flush still lack fault deadlines; Phase 16.7 must address them.
+- No MPLAB configuration edits. Compile selection is limited to PIC32MX shared SPI1, MRF24J40, external EEPROM, MiWi PRO coordinator. Non-PAN uses old synchronous table saves.
+- A target rebuild and RF load test are required. Compare accepted/completed counts, page counts, flush counts and per-child packet sequence gaps; verify EEPROM contents and network recovery after power cycle.
 
 ## Host verification
 Run from this directory:
-- python3 tests/test_eeprom_transactions.py
+- python3 tests/test_eeprom_transactions.py (legacy and actual target feature-selection variants)
+- python3 tests/test_pan_nvm_dispatch.py (actual four deferred-save branches, legacy and PAN async variants)
 - python3 tests/test_temperature_decoder.py
 - python3 tests/test_packet_dispatch.py
 - python3 tests/test_nonblocking_button.py

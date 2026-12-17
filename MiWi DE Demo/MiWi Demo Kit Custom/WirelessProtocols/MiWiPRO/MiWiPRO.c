@@ -59,6 +59,7 @@
     #include "WirelessProtocols/Console.h"
     #include "TCPIP Stack/Delay.h" //#include "TimeDelay.h"
     #include "WirelessProtocols/NVM.h"
+    #include "WirelessProtocols/NVMAsync.h"
     #include "Transceivers/MCHP_MAC.h"
     #include "Transceivers/Transceivers.h"
     #include "WirelessProtocols/MCHP_API.h"
@@ -472,6 +473,12 @@
         BYTE i;
         MIWI_TICK t1, t2;
         
+        /* Service just one EEPROM command on each foreground stack pass.
+         * Even under heavy RF traffic, pending persistence can progress. */
+        #if defined(NVM_ASYNC_ENABLED)
+            NVMAsyncTask();
+        #endif
+
         /* Never claim another MAC bank while the application owns one. */
         if (!MiWiPROStateMachine.bits.RxHasUserData && MiMAC_ReceivedPacket())
         {
@@ -2687,50 +2694,98 @@ START_ASSOCIATION_RESPONSE:
                 {
                     if( t2.Val > COMM_INTERVAL * (FAMILY_TREE_BROADCAST+1))
                     {
-                        MiWiPRONVMStatus.bits.saveFamilyTree = 0;
-                        
-                        // verify the family relationship
-                        if( role != ROLE_PAN_COORDINATOR && FamilyTree[ myShortAddress.v[1] ] != ConnectionTable[myParent].AltAddress.v[1] )
+                        #if defined(NVM_ASYNC_ENABLED)
+                        if (role == ROLE_PAN_COORDINATOR)
                         {
-                            tempShortAddress.v[0] = 0;
-                            tempShortAddress.v[1] = FamilyTree[ myShortAddress.v[1] ];
-                            if( (i = SearchForShortAddress()) < CONNECTION_SIZE )
+                            /* Keep the dirty bit set until a snapshot is accepted. */
+                            if (!NVMAsyncBusy() &&
+                                NVMAsyncSchedule((const BYTE *)FamilyTree, nvmFamilyTree, NUM_COORDINATOR))
+                                MiWiPRONVMStatus.bits.saveFamilyTree = 0;
+                        }
+                        else
+                        #endif
+                        {
+                            MiWiPRONVMStatus.bits.saveFamilyTree = 0;
+
+                            // verify the family relationship
+                            if( role != ROLE_PAN_COORDINATOR && FamilyTree[ myShortAddress.v[1] ] != ConnectionTable[myParent].AltAddress.v[1] )
                             {
-                                myParent = i;
-                            }
-                            else
-                            {
-                                tempNodeStatus.Val = 0xBB;
-                                tempPANID.Val = myPANID.Val;
-                                myParent = AddNodeToNetworkTable();
-                            }   
+                                tempShortAddress.v[0] = 0;
+                                tempShortAddress.v[1] = FamilyTree[ myShortAddress.v[1] ];
+                                if( (i = SearchForShortAddress()) < CONNECTION_SIZE )
+                                {
+                                    myParent = i;
+                                }
+                                else
+                                {
+                                    tempNodeStatus.Val = 0xBB;
+                                    tempPANID.Val = myPANID.Val;
+                                    myParent = AddNodeToNetworkTable();
+                                }   
                         }
                         
-                        nvmPutFamilyTree(FamilyTree); 
+                        nvmPutFamilyTree(FamilyTree);
+                        } 
                     }    
                 }
                 else if( MiWiPRONVMStatus.bits.saveRoutingTable )
                 {
                     if( t2.Val > COMM_INTERVAL * (FAMILY_TREE_BROADCAST+1))
                     {
-                        MiWiPRONVMStatus.bits.saveRoutingTable = 0;
-                        nvmPutRoutingTable(RoutingTable);
+                        #if defined(NVM_ASYNC_ENABLED)
+                        if (role == ROLE_PAN_COORDINATOR)
+                        {
+                            /* Keep the dirty bit set until a snapshot is accepted. */
+                            if (!NVMAsyncBusy() &&
+                                NVMAsyncSchedule((const BYTE *)RoutingTable, nvmRoutingTable, NUM_COORDINATOR/8))
+                                MiWiPRONVMStatus.bits.saveRoutingTable = 0;
+                        }
+                        else
+                        #endif
+                        {
+                            MiWiPRONVMStatus.bits.saveRoutingTable = 0;
+                            nvmPutRoutingTable(RoutingTable);
+                        }
                     }    
                 }
                 else if( MiWiPRONVMStatus.bits.saveNeighborTable )
                 {
                     if( t2.Val > COMM_INTERVAL * (FAMILY_TREE_BROADCAST+1))
                     {
-                        MiWiPRONVMStatus.bits.saveNeighborTable = 0;
-                        nvmPutNeighborRoutingTable(NeighborRoutingTable);
+                        #if defined(NVM_ASYNC_ENABLED)
+                        if (role == ROLE_PAN_COORDINATOR)
+                        {
+                            /* Keep the dirty bit set until a snapshot is accepted. */
+                            if (!NVMAsyncBusy() &&
+                                NVMAsyncSchedule((const BYTE *)NeighborRoutingTable, nvmNeighborRoutingTable, ((WORD)NUM_COORDINATOR/8)*(WORD)NUM_COORDINATOR))
+                                MiWiPRONVMStatus.bits.saveNeighborTable = 0;
+                        }
+                        else
+                        #endif
+                        {
+                            MiWiPRONVMStatus.bits.saveNeighborTable = 0;
+                            nvmPutNeighborRoutingTable(NeighborRoutingTable);
+                        }
                     }    
                 } 
                 else if( MiWiPRONVMStatus.bits.saveConnectionTable )
                 {
                     if( t2.Val > COMM_INTERVAL * (FAMILY_TREE_BROADCAST+1))
                     {
-                        MiWiPRONVMStatus.bits.saveConnectionTable = 0;
-                        nvmPutConnectionTable(ConnectionTable);
+                        #if defined(NVM_ASYNC_ENABLED)
+                        if (role == ROLE_PAN_COORDINATOR)
+                        {
+                            /* Keep the dirty bit set until a snapshot is accepted. */
+                            if (!NVMAsyncBusy() &&
+                                NVMAsyncSchedule((const BYTE *)ConnectionTable, nvmConnectionTable, (WORD)CONNECTION_SIZE*sizeof(CONNECTION_ENTRY)))
+                                MiWiPRONVMStatus.bits.saveConnectionTable = 0;
+                        }
+                        else
+                        #endif
+                        {
+                            MiWiPRONVMStatus.bits.saveConnectionTable = 0;
+                            nvmPutConnectionTable(ConnectionTable);
+                        }
                     }    
                 }           
             #endif
@@ -4599,6 +4654,11 @@ EndOfSearchLoop:
         MACINIT_PARAM MIP;
         BYTE i;
 
+        #if defined(NVM_ASYNC_ENABLED)
+            /* Recovery may read the factory EUI before NVMInit runs. */
+            NVMAsyncFlush();
+        #endif
+
         #if defined(ENABLE_NVM_MAC)
             #include "MAC_EEProm.h"
 //            if( MY_ADDRESS_LENGTH > 6 )
@@ -4883,6 +4943,9 @@ EndOfSearchLoop:
         {
             case POWER_STATE_SLEEP:
                 {
+                    #if defined(NVM_ASYNC_ENABLED)
+                        NVMAsyncFlush();
+                    #endif
                     #if defined(ENABLE_NETWORK_FREEZER)
                         if( MiWiPRONVMStatus.bits.saveConnectionTable )
                         {

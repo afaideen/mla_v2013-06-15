@@ -22,9 +22,12 @@ stubs = r'''
 #include "MSPI.h"
 #include "MSPI_EEPROM.h"
 #include "MSPI_EEPROM.h"
+#include "NVMAsync.h"
 #define MCHP_EEPROM 2
 #define MCHP_4KBIT 3
 #define NVM_PAGE_SIZE 16
+#define TOTAL_NVM_BYTES 256
+#define EEPROM_MAC_ADDR 250
 #define SPI_READ 3
 #define SPI_WRITE 2
 #define SPI_RD_STATUS 5
@@ -34,6 +37,9 @@ static DWORD ticks;
 #define _CP0_GET_COUNT() (ticks)
 static volatile DWORD mspiEepromTransactions, mspiEepromMaskMaxTicks, mspiEepromPendingIrqs;
 static unsigned expected_ie=1, busy=0, wel=0, op=0, pos=0, addr=0;
+#if defined(NVM_ASYNC_ENABLED)
+static unsigned forced_busy=0;
+#endif
 static unsigned writes=0, reads=0, data_len=0, max_data=0, delay_calls=0;
 static DWORD previous_transaction=0;
 static BYTE memory[256];
@@ -74,6 +80,9 @@ static BYTE SPIGet(void)
     start_command();
     if (op==SPI_RD_STATUS)
     {
+        #if defined(NVM_ASYNC_ENABLED)
+        if (forced_busy) return 1;
+        #endif
         if (busy) { --busy; return 1; }
         return 0;
     }
@@ -143,6 +152,71 @@ int main(void)
     assert(!RFIE && RFIF && MAC_nCS);
     assert(dest[0]==source[0]);
     assert(mspiEepromMaskMaxTicks<=18);
+    #if defined(NVM_ASYNC_ENABLED)
+    /* Snapshot owns bytes and QUEUE ACCEPTED != durable. */
+    {
+        BYTE snapshot[40], replacement[40];
+        DWORD last, steps=0, packets_serviced=0, accepted, completed;
+        unsigned j, writes_before;
+        RFIE=1; RF_INT_PIN=1; expected_ie=1;
+        for (j=0;j<sizeof(snapshot);++j)
+        {
+            snapshot[j]=(BYTE)(110+j);
+            replacement[j]=snapshot[j];
+        }
+        last=mspiEepromTransactions;
+        accepted=nvmAsyncAccepted;
+        completed=nvmAsyncCompleted;
+        writes_before=writes;
+        assert(NVMAsyncSchedule(snapshot, 63, 32));
+        assert(NVMAsyncBusy() && nvmAsyncAccepted==accepted+1);
+        assert(nvmAsyncCompleted==completed && mspiEepromTransactions==last);
+        assert(!NVMAsyncSchedule(snapshot, 100, 5));
+        memset(snapshot, 0, sizeof(snapshot));
+        /* Stuck WIP must return to the foreground on every task call. */
+        forced_busy=1;
+        for (j=0;j<20;++j)
+        {
+            last=mspiEepromTransactions;
+            NVMAsyncTask();
+            assert(mspiEepromTransactions==last+1);
+            assert(NVMAsyncBusy() && RFIE && MAC_nCS);
+            ++packets_serviced;
+        }
+        forced_busy=0;
+        while (NVMAsyncBusy())
+        {
+            last=mspiEepromTransactions;
+            NVMAsyncTask();
+            assert(mspiEepromTransactions==last+1);
+            assert(RFIE && MAC_nCS);
+            ++packets_serviced;
+            assert(++steps<100);
+        }
+        assert(packets_serviced>20);
+        assert(writes==writes_before+3 && nvmAsyncPages==3);
+        assert(nvmAsyncCompleted==completed+1 && !busy);
+        assert(!memcmp(memory+63,replacement,32));
+        /* Idle task performs no SPI activity. Invalid range preserves EUI. */
+        last=mspiEepromTransactions;
+        NVMAsyncTask();
+        assert(!NVMAsyncSchedule(replacement, 249, 2));
+        assert(!NVMAsyncSchedule(replacement, 250, 1));
+        assert(!NVMAsyncSchedule(replacement, 0, 0));
+        assert(mspiEepromTransactions==last);
+        /* Immediate read and write preserve the queue's ordering. */
+        assert(NVMAsyncSchedule(replacement, 96, 8));
+        NVMRead(dest, 96, 8);
+        assert(!NVMAsyncBusy() && !memcmp(dest,replacement,8));
+        assert(NVMAsyncSchedule(replacement, 96, 8));
+        NVMWrite(source, 100, 4);
+        assert(!NVMAsyncBusy() && !memcmp(memory+96,replacement,4));
+        assert(!memcmp(memory+100,source,4));
+        assert(nvmAsyncFlushes==2);
+        assert(nvmAsyncAccepted==3 && nvmAsyncCompleted==3);
+        puts("PASS: cooperative snapshot, one command per call, WIP stall yields, page split, rejection, synchronous ordering");
+    }
+    #endif
     puts("PASS: legacy SPI header collision, INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
     return 0;
 }
@@ -156,9 +230,14 @@ with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "GenericTypeDefs.h").write_text(
         "#ifndef MOCK_GENERIC_TYPES_H\n#define MOCK_GENERIC_TYPES_H\n"
         "#include <stdint.h>\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\n"
-        "typedef uint32_t DWORD;\n#endif\n", encoding="utf-8")
+        "typedef uint32_t DWORD;\ntypedef int BOOL;\n#define TRUE 1\n#define FALSE 0\n#endif\n", encoding="utf-8")
     path.write_text(stubs + guard + nvm + test, encoding="utf-8")
-    subprocess.run([os.environ.get("CC", "cc"), "-std=c89", "-pedantic-errors",
-                    "-Wall", "-Wextra", "-Werror", "-I", str(root / "WirelessProtocols"),
-                    "-I", tmp, str(path), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    # Check both the legacy and actual target header feature selection.
+    target_flags = ["__PIC32MX__", "WIRELESS_EVAL_BOARD", "HARDWARE_SPI",
+                    "MRF24J40", "EEPROM_SHARE_SPI", "ENABLE_NVM",
+                    "USE_EXTERNAL_EEPROM", "PROTOCOL_MIWI_PRO", "NWK_ROLE_COORDINATOR"]
+    for flags in ([], ["-D" + flag for flag in target_flags]):
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c89", "-pedantic-errors",
+                        "-Wall", "-Wextra", "-Werror", "-I", str(root / "WirelessProtocols"),
+                        "-I", tmp] + flags + [str(path), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
