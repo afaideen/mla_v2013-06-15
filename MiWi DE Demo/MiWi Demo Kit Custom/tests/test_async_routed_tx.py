@@ -146,6 +146,21 @@ int main(void)
     assert(MiWiPRONVMStatus.bits.saveRoutingTable && MiWiPRONVMStatus.bits.saveNeighborTable);
     MiWiPRO_DirectTxTask();assert(!directCount && directStats.noRoute==2);
     MiWiPRO_GetDirectTxStats(&stats);assert(stats.queued==0 && stats.routedStarted==3);
+    /* A stale neighbor row must not mask a reachable alternate. */
+    NeighborRoutingTable[1][0]=4;NeighborRoutingTable[3][0]=4;
+    RoutingTable[0]=8;FamilyTree[3]=0;
+    assert(FindRoutingPath(2)==3);
+    RoutingTable[0]=10;RouterFailures[1]=2;
+    assert(MiWiPRO_QueueUnicast(1,0,p,1));MiWiPRO_DirectTxTask();
+    assert(wireDest.Val==0x0100);
+    radioResult=MRF_TX_FAILED;MiWiPRO_DirectTxTask();
+    MiWiPRO_DirectTxTask();
+    assert(wireDest.Val==0x0300 && wire[4]==1 && wire[5]==2);
+    radioResult=MRF_TX_OK;MiWiPRO_DirectTxTask();directAckSeen=1;
+    MiWiPRO_DirectTxTask();assert(!directCount && directStats.delivered==4);
+    RoutingTable[0]=0;assert(FindRoutingPath(2)==0xFF);
+    RoutingTable[0]=2;assert(FindRoutingPath(2)==1);
+    puts("PASS: alternate retry, final address, no route and restored tree");
     puts("PASS: direct and routed ACK, next-hop header, sleeping hop, indirect reserve/poll/time sync, MAC ownership, retry, stale peer, route failure and start deadline");
     return 0;
 }

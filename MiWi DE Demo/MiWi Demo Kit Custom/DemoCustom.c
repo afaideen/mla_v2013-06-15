@@ -107,7 +107,7 @@ static BOOL heartbeatTimeoutActive = FALSE;
     static MIWI_ASYNC_TX_STATS txStatsSnapshot;
 #endif
 #if defined(ENABLE_CONSOLE)
-    static char rxReport[1280];
+    static char rxReport[1536];
     static WORD rxReportPos = 0;
 #endif
 #endif
@@ -211,6 +211,7 @@ void APP_RX_DiagnosticsTask(void)
         DWORD tempOk, tempBad;
         DWORD pktHandled, pktRejected, pktIgnored, pktReplyFailed;
         BYTE tempActive;
+        APP_REPORT_STATS reports;
 #endif
 #ifdef MIWI_PRO_ASYNC_TX
         if (!MRF24J40_SpiFaultActive())
@@ -304,6 +305,11 @@ void APP_RX_DiagnosticsTask(void)
                     "[PKT] handled=%lu reject=%lu ignored=%lu replyFail=%lu\r\n",
                     (unsigned long)pktHandled, (unsigned long)pktRejected,
                     (unsigned long)pktIgnored, (unsigned long)pktReplyFailed);
+                APP_ReportGetStats(&reports);
+                sprintf(rxReport + strlen(rxReport),
+                    "[REPORT] sent=%lu fail=%lu consecutive=%u recovered=%lu\r\n",
+                    (unsigned long)reports.sent, (unsigned long)reports.failed,
+                    (unsigned int)reports.consecutive, (unsigned long)reports.recovered);
                 rxReportPos = 0;
             }
 #endif
@@ -335,6 +341,10 @@ void main(void)
     MIWI_TICK now, t1_rtcc;
     MIWI_TICK t_rtcc = {0}, connectionWait = {0};
     BOOL nodeInfoShown = FALSE;
+#if defined(__PIC32MX__) && defined(MRF24J40)
+    APP_REPORT_STATS reports;
+    BOOL parentDown = FALSE;
+#endif
     BOOL res;
 	BOOL useStoredNetwork = FALSE;
     
@@ -432,6 +442,18 @@ void main(void)
             (void)APP_PacketDispatchTask(
                 (state == APP_STATE_NODE_INFO || state == APP_STATE_WAIT_FOR_CONNECTION) ?
                     APP_PACKET_QUIET : APP_PACKET_NORMAL, 0, NULL);
+#if defined(__PIC32MX__) && defined(MRF24J40)
+        if (networkJoined && state != APP_STATE_TEMP_DEMO)
+        {
+            APP_ReportTask();
+            APP_ReportGetStats(&reports);
+            if (parentDown != (reports.consecutive >= APP_PARENT_LIMIT))
+            {
+                parentDown = (reports.consecutive >= APP_PARENT_LIMIT);
+                nodeInfoShown = FALSE;
+            }
+        }
+#endif
         switch (state)
 		{
 			case APP_STATE_INIT:
@@ -467,6 +489,10 @@ void main(void)
                 MiApp_ProtocolInit(useStoredNetwork);
                 #endif
 				if(useStoredNetwork) {
+#if defined(__PIC32MX__) && defined(MRF24J40)
+                    APP_ReportReset();
+                    parentDown = FALSE;
+#endif
 					LCDDisplay((char *)"Network Restored!", 0, 0);
 //                    if(security == 1) {
 //                        state = APP_STATE_CHANNEL_SELECT;
@@ -491,6 +517,10 @@ void main(void)
 				networkJoined = FALSE;
 				if (App_NetworkSetup())
 				{
+#if defined(__PIC32MX__) && defined(MRF24J40)
+                    APP_ReportReset();
+                    parentDown = FALSE;
+#endif
 					networkJoined = TRUE;
 					connectionWait = MiWi_TickGet();
 					state = APP_STATE_WAIT_FOR_CONNECTION;
@@ -604,10 +634,28 @@ void main(void)
 			case APP_STATE_NODE_INFO:
 				if (!nodeInfoShown)
                 {
-                    App_ShowNodeInfo();
+#if defined(__PIC32MX__) && defined(MRF24J40)
+                    if (parentDown)
+                        LCDDisplay((char *)"Parent missing  SW2: Rejoin     ", 0, 0);
+                    else
+#endif
+                        App_ShowNodeInfo();
                     nodeInfoShown = TRUE;
                 }
-                if (ButtonPressed() != 0)
+                sw = ButtonPressed();
+#if defined(__PIC32MX__) && defined(MRF24J40)
+                if (parentDown && sw == SW2)
+                {
+                    /* Explicit user choice. Discard old-network application frames. */
+                    networkJoined = FALSE;
+                    appRxHead = appRxTail = appRxCount = 0;
+                    APP_TempReset();
+                    lastView = 0xFF;
+                    state = APP_STATE_CHANNEL_SELECT;
+                    break;
+                }
+#endif
+                if (sw != 0)
                 {
                     lastView = 0xFF;
                     state = APP_STATE_MENU;

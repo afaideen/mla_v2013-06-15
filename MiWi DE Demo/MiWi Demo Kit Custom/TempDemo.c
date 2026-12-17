@@ -88,6 +88,16 @@ typedef struct
 } APP_TEMP_SLOT;
 static APP_TEMP_SLOT tempSlots[CONNECTION_SIZE];
 static DWORD tempAccepted, tempRejected;
+/* One-byte hints only. Collisions and slot reuse always fall back to lookup. */
+static BYTE tempHint[CONNECTION_SIZE];
+
+static BOOL TempPeerMatches(BYTE i, WORD source)
+{
+    return i < CONNECTION_SIZE && ConnectionTable[i].status.bits.isValid &&
+           ConnectionTable[i].status.bits.shortAddressValid &&
+           ConnectionTable[i].PANID.Val == myPANID.Val &&
+           ConnectionTable[i].AltAddress.Val == source;
+}
 
 void APP_TempReset(void)
 {
@@ -140,7 +150,7 @@ void APP_TempGetStats(DWORD *accepted, DWORD *rejected, BYTE *active)
     *rejected = tempRejected;
     *active = 0;
     for (i = 0; i < CONNECTION_SIZE; ++i)
-        if (APP_TempGetRecord(i, &record))
+        if (APP_TempGetRecord(i, &record) && !record.stale)
             ++(*active);
 }
 
@@ -174,20 +184,29 @@ BOOL APP_TempHandleMessage(const RECEIVED_MESSAGE *message)
         ++tempRejected;
         return TRUE;
     }
-    for (i = 0; i < CONNECTION_SIZE; ++i)
-        if (ConnectionTable[i].status.bits.isValid &&
-            ConnectionTable[i].status.bits.shortAddressValid &&
-            ConnectionTable[i].PANID.Val == message->SourcePANID.Val &&
-            ConnectionTable[i].AltAddress.Val == source)
-            break;
-    if (i == CONNECTION_SIZE)
+    j = (BYTE)((source ^ (source >> 8)) % CONNECTION_SIZE);
+    i = tempHint[j];
+    if (!TempPeerMatches(i, source))
     {
-        ++tempRejected;
-        return TRUE;
+        for (i = 0; i < CONNECTION_SIZE; ++i)
+            if (TempPeerMatches(i, source))
+                break;
+        if (i == CONNECTION_SIZE)
+        {
+            ++tempRejected;
+            return TRUE;
+        }
+        tempHint[j] = i;
     }
     slot = &tempSlots[i];
     if (!TempSlotMatches(i))
+    {
         slot->record.packetCount = 0;
+        slot->record.recoveries = 0;
+    }
+    else if (slot->record.stale)
+        ++slot->record.recoveries;
+    slot->record.stale = FALSE;
     slot->longAddressValid = ConnectionTable[i].status.bits.longAddressValid;
     if (slot->longAddressValid)
         for (j = 0; j < MY_ADDRESS_LENGTH; ++j)
@@ -455,6 +474,107 @@ APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BY
     return event;
 }
 /* END APP_PACKET_DISPATCH */
+
+#if defined(__PIC32MX__) && defined(MRF24J40)
+/* BEGIN APP_REPORT */
+static APP_REPORT_STATS reportStats;
+static BYTE ageIndex;
+#ifdef MIWI_PRO_ASYNC_TX
+extern BYTE myParent;
+static MIWI_TICK lastReport;
+static DWORD reportDelay;
+#endif
+
+void APP_ReportReset(void)
+{
+    ageIndex = 0;
+    reportStats.sent = reportStats.failed = reportStats.recovered = 0;
+    reportStats.consecutive = 0;
+#ifdef MIWI_PRO_ASYNC_TX
+    lastReport = MiWi_TickGet();
+    /* Spread the first transmissions of nodes joining together. */
+    reportDelay = ONE_SECOND + ((myShortAddress.v[0] ^ myShortAddress.v[1]) % 32UL) *
+                  (ONE_SECOND / 4UL);
+#endif
+}
+
+void APP_ReportGetStats(APP_REPORT_STATS *out)
+{
+    if (out != NULL)
+        *out = reportStats;
+}
+
+#ifdef MIWI_PRO_ASYNC_TX
+static BOOL ReportToParent(void)
+{
+    BYTE peer = myParent;
+    BYTE data[TEMP_PKT_LENGTH];
+    WORD sample;
+    DWORD stamp;
+    if (!MiWiPROStateMachine.bits.memberOfNetwork || peer >= CONNECTION_SIZE ||
+        !ConnectionTable[peer].status.bits.isValid ||
+        !ConnectionTable[peer].status.bits.shortAddressValid ||
+        ConnectionTable[peer].PANID.Val != myPANID.Val ||
+        ConnectionTable[peer].AltAddress.Val == myShortAddress.Val ||
+        ConnectionTable[peer].AltAddress.v[0] != 0 ||
+        ConnectionTable[peer].AltAddress.v[1] >= NUM_COORDINATOR)
+        return FALSE;
+
+    sample = (WORD)ReadTempSensor_WirelessEvalBoard() * 10u;
+    stamp = RTCC_GetTimestamp();
+    data[0] = TEMP_PKT;
+    data[1] = (BYTE)(stamp >> 24);
+    data[2] = (BYTE)(stamp >> 16);
+    data[3] = (BYTE)(stamp >> 8);
+    data[4] = (BYTE)stamp;
+    data[5] = (BYTE)(sample >> 8);
+    data[6] = (BYTE)sample;
+    data[7] = data[8] = 0; /* No battery input on the eval board. */
+    data[9] = myShortAddress.v[1];
+    data[10] = myShortAddress.v[0];
+    return APP_SendPacket(peer, security, data, sizeof(data));
+}
+#endif
+
+void APP_ReportTask(void)
+{
+    MIWI_TICK now = MiWi_TickGet();
+    APP_TEMP_SLOT *slot = &tempSlots[ageIndex];
+    /* Inspect one slot per pass. Latch stale across tick rollover. */
+    if (!TempSlotMatches(ageIndex))
+        slot->valid = FALSE;
+    else if ((DWORD)(now.Val - slot->record.receivedTick) >=
+             APP_STALE_SECONDS * ONE_SECOND)
+        slot->record.stale = TRUE;
+    if (++ageIndex == CONNECTION_SIZE)
+        ageIndex = 0;
+#ifdef MIWI_PRO_ASYNC_TX
+    /* The PAN remains a receiver. No synchronous PAN sends or scans. */
+    if (role == ROLE_PAN_COORDINATOR || myShortAddress.Val == 0 ||
+        MiWi_TickGetDiff(now, lastReport) < reportDelay ||
+        MRF24J40_SpiFaultActive())
+        return;
+    if (ReportToParent())
+    {
+        ++reportStats.sent;
+        if (reportStats.consecutive >= APP_PARENT_LIMIT)
+            ++reportStats.recovered;
+        reportStats.consecutive = 0;
+    }
+    else
+    {
+        ++reportStats.failed;
+        if (reportStats.consecutive < APP_PARENT_LIMIT)
+            ++reportStats.consecutive;
+    }
+    lastReport = MiWi_TickGet();
+    reportDelay = APP_REPORT_SECONDS * ONE_SECOND;
+    if (reportStats.consecutive >= APP_PARENT_LIMIT)
+        reportDelay *= 2UL;
+#endif
+}
+/* END APP_REPORT */
+#endif
 //unsigned char msg[] = "MiWi Rocks!";
 /*********************************************************************
 * Function:         void TempDemo(void)
@@ -536,6 +656,10 @@ void TempDemo(void)
     while(Run_Demo)
     {
         event = APP_PacketDispatchTask(exitPending ? APP_PACKET_EXIT_WAIT : APP_PACKET_TEMP_DEMO, 0, NULL);
+#if defined(__PIC32MX__) && defined(MRF24J40)
+        if (!exitPending && event != APP_PACKET_EVENT_EXIT)
+            APP_ReportTask();
+#endif
         if (exitPending)
         {
             if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT ||
@@ -887,7 +1011,9 @@ void PrintTempLCD(void)
             tenths < 0 ? "-" : "", magnitude / 10L, magnitude % 10L);
     if (remote)
     {
-        if (battery == 0)
+        if (record.stale)
+            sprintf(line2, "STALE");
+        else if (battery == 0)
             sprintf(line2, "Batt:N/A R%u", (unsigned int)rssi);
         else
             sprintf(line2, "B%u.%02uV R%u", (unsigned int)(battery / 100u),

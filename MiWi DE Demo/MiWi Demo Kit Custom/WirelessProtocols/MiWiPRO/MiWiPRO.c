@@ -2735,7 +2735,10 @@ START_ASSOCIATION_RESPONSE:
                             MiWiPRONVMStatus.bits.saveFamilyTree = 0;
 
                             // verify the family relationship
-                            if( role != ROLE_PAN_COORDINATOR && FamilyTree[ myShortAddress.v[1] ] != ConnectionTable[myParent].AltAddress.v[1] )
+                            if( role == ROLE_COORDINATOR && myShortAddress.v[1] < NUM_COORDINATOR &&
+                                FamilyTree[myShortAddress.v[1]] < NUM_COORDINATOR &&
+                                (myParent >= CONNECTION_SIZE || !ConnectionTable[myParent].status.bits.isValid ||
+                                 FamilyTree[myShortAddress.v[1]] != ConnectionTable[myParent].AltAddress.v[1]) )
                             {
                                 tempShortAddress.v[0] = 0;
                                 tempShortAddress.v[1] = FamilyTree[ myShortAddress.v[1] ];
@@ -3000,7 +3003,8 @@ START_ASSOCIATION_RESPONSE:
             // second, check if my neighbor know this guy
             for(i = 0; i < NUM_COORDINATOR; i++)
             {
-                if( NeighborRoutingTable[i][destMSB/8] & (0x01 << (destMSB % 8)) )
+                if( i != myShortAddress.v[1] && (RoutingTable[i/8] & (1u << (i%8))) &&
+                    (NeighborRoutingTable[i][destMSB/8] & (0x01 << (destMSB % 8))) )
                 {
                     return i;
                 }    
@@ -3065,7 +3069,11 @@ START_ASSOCIATION_RESPONSE:
                 }    
                 if( RoutingTable[target/8] & (0x01 << (target % 8)) )
                 {
-                    return target;
+                    /* A newly joined coordinator may know its parent before
+                 * receiving the first routing advertisement. */
+                if (target == myShortAddress.v[1])
+                    return 0xFF;
+                return target;
                 }    
                 
                 // check if I know this guy along with the child path
@@ -3095,7 +3103,8 @@ START_ASSOCIATION_RESPONSE:
                 }
                 for(k = 0; k < NUM_COORDINATOR; k++)
                 {
-                    if( NeighborRoutingTable[k][target/8] & (0x01 << (target%8)) )
+                    if( k != myShortAddress.v[1] && (RoutingTable[k/8] & (1u << (k%8))) &&
+                        (NeighborRoutingTable[k][target/8] & (0x01 << (target%8))) )
                     {
                         return k;
                     }    
@@ -3116,7 +3125,8 @@ START_ASSOCIATION_RESPONSE:
                         {
                             for(j = 0; j < NUM_COORDINATOR; j++)
                             {
-                                if( NeighborRoutingTable[j][k/8] & (0x01 << (k%8)) )
+                                if( j != myShortAddress.v[1] && (RoutingTable[j/8] & (1u << (j%8))) &&
+                                    (NeighborRoutingTable[j][k/8] & (0x01 << (k%8))) )
                                 {
                                     return j;
                                 }    
@@ -3133,17 +3143,16 @@ START_ASSOCIATION_RESPONSE:
             {
                 i = destMSB;
                 loopCheck = 0;
-                while( (FamilyTree[i] != myShortAddress.v[1]) ||
-                    (RoutingTable[i/8] & (0x01 << (i % 8))) )
+                while( FamilyTree[i] != myShortAddress.v[1] )
                 {
                     i = FamilyTree[i];
                     if (i >= NUM_COORDINATOR) return 0xFF;
                     if( loopCheck++ > NUM_COORDINATOR )
                     {
-                        break;
+                        return 0xFF;
                     }
                 }
-                return i;  
+                return (RoutingTable[i/8] & (1u << (i%8))) ? i : 0xFF;  
             }
             else
             {
@@ -3164,6 +3173,10 @@ START_ASSOCIATION_RESPONSE:
                         break;
                     }   
                 }    
+                /* A newly joined coordinator may know its parent before
+                 * receiving the first routing advertisement. */
+                if (target == myShortAddress.v[1])
+                    return 0xFF;
                 return target;
             }           
             return 0xFF;

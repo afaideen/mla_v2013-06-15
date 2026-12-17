@@ -102,12 +102,26 @@ typedef struct
     DWORD timestamp;
     DWORD receivedTick;
     DWORD packetCount;
+    BOOL stale;
+    DWORD recoveries;
 } APP_TEMP_RECORD;
 void APP_TempReset(void);
 BOOL APP_TempHandleMessage(const RECEIVED_MESSAGE *message);
 BOOL APP_TempGetRecord(BYTE index, APP_TEMP_RECORD *record);
 void APP_TempGetStats(DWORD *accepted, DWORD *rejected, BYTE *active);
 #if defined(__PIC32MX__) && defined(MRF24J40)
+/* Reporting to the current parent on the PIC32 MiWi PRO demo. */
+#define APP_REPORT_SECONDS 10UL
+#define APP_STALE_SECONDS (4UL * APP_REPORT_SECONDS)
+#define APP_PARENT_LIMIT 3u
+typedef struct
+{
+    DWORD sent, failed, recovered;
+    BYTE consecutive;
+} APP_REPORT_STATS;
+void APP_ReportReset(void);
+void APP_ReportTask(void);
+void APP_ReportGetStats(APP_REPORT_STATS *out);
 /* Foreground application RX FIFO. The exposed message is valid until discard. */
 #define APP_RX_QUEUE_DEPTH 8
 extern RECEIVED_MESSAGE appRxMessage;
