@@ -1514,11 +1514,12 @@ void HandleSecurity(void);
     }
 
 #if defined(__PIC32MX__)
-    BOOL MRF24J40_StartDirectTx(BYTE *destination, WORD_VAL pan, BOOL secure,
-                              BYTE *payload, BYTE length)
+    BOOL MRF24J40_StartAsyncTx(BYTE *destination, WORD_VAL pan, BOOL secure,
+                              BYTE packetType, BYTE *payload, BYTE length)
     {
         MAC_TRANS_PARAM param;
         param.flags.Val = 0;
+        param.flags.bits.packetType = packetType;
         param.flags.bits.ackReq = 1;
         param.flags.bits.secEn = secure;
         param.altDestAddr = TRUE;
@@ -1526,6 +1527,13 @@ void HandleSecurity(void);
         param.DestAddress = destination;
         param.DestPANID.Val = pan.Val;
         return SendPacketInternal(param, payload, length, TRUE);
+    }
+
+    BOOL MRF24J40_StartDirectTx(BYTE *destination, WORD_VAL pan, BOOL secure,
+                              BYTE *payload, BYTE length)
+    {
+        return MRF24J40_StartAsyncTx(destination, pan, secure, PACKET_TYPE_DATA,
+                                    payload, length);
     }
 
     BYTE MRF24J40_PollTx(void)

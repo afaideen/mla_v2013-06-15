@@ -8,7 +8,7 @@
 *				Microchip C30 v2.03 or higher	
 * Company:		Microchip Technology, Inc.
 *
-* Copyright © 2007-2008 Microchip Technology Inc.  All rights reserved.
+* Copyright ¬© 2007-2008 Microchip Technology Inc.  All rights reserved.
 *
 * Microchip licenses to you the right to use, modify, copy and distribute 
 * Software only when embedded on a Microchip microcontroller or digital 
@@ -19,7 +19,7 @@
 * You should refer to the license agreement accompanying this Software for 
 * additional information regarding your rights and obligations.
 *
-* SOFTWARE AND DOCUMENTATION ARE PROVIDED ìAS ISî WITHOUT WARRANTY OF ANY 
+* SOFTWARE AND DOCUMENTATION ARE PROVIDED ‚ÄúAS IS‚Äù WITHOUT WARRANTY OF ANY 
 * KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION, ANY 
 * WARRANTY OF MERCHANTABILITY, TITLE, NON-INFRINGEMENT AND FITNESS FOR A 
 * PARTICULAR PURPOSE. IN NO EVENT SHALL MICROCHIP OR ITS LICENSORS BE 
@@ -70,9 +70,13 @@ void MiWiPROTasks(void);
 typedef struct
 {
     DWORD queuedTotal, delivered, macFailed, macTimeout, ackTimeout, rejected, retries, stale;
+    DWORD routedStarted, noRoute, routedSleepHopOK, routedHopOK;
+    DWORD indirectStored, indirectFull, indirectExpired, indirectDeferred;
+    DWORD indirectMacOK, indirectMacFailed;
     BYTE queued, peak, state;
 } MIWI_ASYNC_TX_STATS;
 BOOL MiWiPRO_CanQueueDirect(BYTE index);
+BOOL MiWiPRO_QueueUnicast(BYTE index, BOOL secure, const BYTE *payload, BYTE length);
 BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE length);
 void MiWiPRO_DirectTxTask(void);
 void MiWiPRO_GetDirectTxStats(MIWI_ASYNC_TX_STATS *stats);

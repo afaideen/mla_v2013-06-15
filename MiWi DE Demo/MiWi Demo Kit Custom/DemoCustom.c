@@ -106,7 +106,7 @@ static BOOL heartbeatTimeoutActive = FALSE;
     static MIWI_ASYNC_TX_STATS txStatsSnapshot;
 #endif
 #if defined(ENABLE_CONSOLE)
-    static char rxReport[1024];
+    static char rxReport[1280];
     static WORD rxReportPos = 0;
 #endif
 #endif
@@ -280,6 +280,18 @@ void APP_RX_DiagnosticsTask(void)
                     (unsigned long)txStatsSnapshot.rejected,
                     (unsigned long)txStatsSnapshot.retries,
                     (unsigned long)txStatsSnapshot.stale);
+                sprintf(rxReport + strlen(rxReport),
+                    "[TXR] start=%lu noRoute=%lu hop=%lu sleepHop=%lu stored=%lu full=%lu expired=%lu defer=%lu pollOK=%lu pollFail=%lu\r\n",
+                    (unsigned long)txStatsSnapshot.routedStarted,
+                    (unsigned long)txStatsSnapshot.noRoute,
+                    (unsigned long)txStatsSnapshot.routedHopOK,
+                    (unsigned long)txStatsSnapshot.routedSleepHopOK,
+                    (unsigned long)txStatsSnapshot.indirectStored,
+                    (unsigned long)txStatsSnapshot.indirectFull,
+                    (unsigned long)txStatsSnapshot.indirectExpired,
+                    (unsigned long)txStatsSnapshot.indirectDeferred,
+                    (unsigned long)txStatsSnapshot.indirectMacOK,
+                    (unsigned long)txStatsSnapshot.indirectMacFailed);
 #endif
                 APP_TempGetStats(&tempOk, &tempBad, &tempActive);
                 sprintf(rxReport + strlen(rxReport),

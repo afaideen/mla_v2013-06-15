@@ -38,7 +38,7 @@ static BYTE role, currentChannel=26;
 #ifdef MIWI_PRO_ASYNC_TX
 #define ROLE_PAN_COORDINATOR 0x02
 static BYTE asyncCalls, syncCalls;
-static BOOL MiWiPRO_QueueDirect(BYTE peer, BOOL secure, const BYTE *payload, BYTE len)
+static BOOL MiWiPRO_QueueUnicast(BYTE peer, BOOL secure, const BYTE *payload, BYTE len)
 {
     (void)secure; assert(!pending && len > 0);
     ++asyncCalls; lastCmd=payload[0]; lastPeer=peer;
@@ -154,7 +154,7 @@ int main(void)
     APP_PacketDispatchTask(APP_PACKET_NORMAL,0,NULL);
     APP_PacketGetStats(&handled,&rejected,&ignored,&failed);
     assert(rejected==1 && failed==1 && syncCalls==0 && asyncCalls==4);
-    puts("PASS: PAN direct TX success/rejection, no synchronous fallback, config rejected.");
+    puts("PASS: PAN async TX success/rejection, no synchronous fallback, config rejected.");
 #endif
     puts("PASS: common dispatch, source-bound replies and ACK, queue release before replies, all demo modes, malformed and unknown source, ignored commands, recovery and counters.");
     return 0;

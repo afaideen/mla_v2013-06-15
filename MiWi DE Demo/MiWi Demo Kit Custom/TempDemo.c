@@ -219,7 +219,7 @@ static DWORD packetHandled, packetRejected, packetIgnored, packetReplyFailed;
 static BOOL ProcessConfigPayloadFrom(const BYTE *payload, BYTE peerIndex);
 
 /* Never fall back to blocking network ACK waits on the PAN coordinator.
- * QueueDirect copies bytes and records rejected requests. */
+ * QueueUnicast copies bytes and records rejected requests. */
 BOOL APP_PanNonblocking(void)
 {
 #ifdef MIWI_PRO_ASYNC_TX
@@ -234,7 +234,7 @@ BOOL APP_SendPacket(BYTE peer, BOOL secure, const BYTE *payload, BYTE length)
     BYTE i;
 #ifdef MIWI_PRO_ASYNC_TX
     if (APP_PanNonblocking())
-        return MiWiPRO_QueueDirect(peer, secure, payload, length);
+        return MiWiPRO_QueueUnicast(peer, secure, payload, length);
 #endif
     MiApp_FlushTx();
     for (i = 0; i < length; ++i)

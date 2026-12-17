@@ -223,6 +223,8 @@
     typedef struct
     {
         WORD_VAL pan, address, localAddress;
+        BYTE peerEui[MY_ADDRESS_LENGTH];
+        BYTE routeHop;
         BYTE connectionIndex, retries;
         BYTE length;
         BOOL secure;
@@ -232,9 +234,21 @@
     static BYTE directHead, directTail, directCount, directState;
     static BYTE directSequence;
     static BOOL directAckSeen, directAckRequired;
-    static MIWI_TICK directAckStart;
+    static MIWI_TICK directAckStart, directStartTick;
+    static BOOL directStartWaiting;
     static MIWI_ASYNC_TX_STATS directStats;
     static BYTE directFrame[TX_BUFFER_SIZE + MIWI_PRO_HEADER_LEN];
+    #if defined(ENABLE_INDIRECT_MESSAGE)
+        static BOOL asyncIndirectOwned[INDIRECT_MESSAGE_SIZE];
+        static BYTE asyncIndirectPeer[INDIRECT_MESSAGE_SIZE];
+        static BYTE asyncIndirectEui[INDIRECT_MESSAGE_SIZE][MY_ADDRESS_LENGTH];
+        static BYTE asyncIndirectActive = 0xFF, asyncIndirectPending = 0xFF;
+        static BYTE asyncIndirectFrame[TX_BUFFER_SIZE + MIWI_PRO_HEADER_LEN + 5];
+        static BYTE asyncIndirectLength, asyncIndirectType;
+        static MIWI_TICK asyncIndirectPollTick;
+        static BOOL AsyncIndirectPoll(BYTE index, BYTE packetType);
+        static BOOL AsyncIndirectTask(void);
+    #endif
 #endif
     #if defined(ENABLE_MIWI_PRO_ACKNOWLEDGEMENT)
         BOOL MiWiPROAckRequired = TRUE;
@@ -2581,6 +2595,17 @@ START_ASSOCIATION_RESPONSE:
                 {
                     if( MiWi_TickGetDiff(t1, indirectMessages[i].TickStart) > INDIRECT_MESSAGE_TIMEOUT )
                     {
+#ifdef MIWI_PRO_ASYNC_TX
+                        if (asyncIndirectOwned[i])
+                        {
+                            if (asyncIndirectActive == i)
+                                continue;
+                            if (asyncIndirectPending == i)
+                                asyncIndirectPending = 0xFF;
+                            asyncIndirectOwned[i] = FALSE;
+                            ++directStats.indirectExpired;
+                        }
+#endif
                         indirectMessages[i].flags.Val = 0x00;   
                     }    
                 }    
@@ -2920,7 +2945,7 @@ START_ASSOCIATION_RESPONSE:
             BYTE target;
             BYTE loopCheck;
             
-            if( nodeMSB == 0 )
+            if( nodeMSB == 0 || nodeMSB >= NUM_COORDINATOR )
             {
                 return 0;
             }
@@ -2935,6 +2960,7 @@ START_ASSOCIATION_RESPONSE:
             while( FamilyTree[target] )
             {
                 target = FamilyTree[target];
+                if (target >= NUM_COORDINATOR) return 0;
                 depth++;
                 if( loopCheck++ > NUM_COORDINATOR )
                 {
@@ -2959,7 +2985,7 @@ START_ASSOCIATION_RESPONSE:
             BYTE destRole = DEST_NULL;
             
             // house keeping check
-            if( (destMSB > NUM_COORDINATOR) || (FamilyTree[0] == 0 && FamilyTree[destMSB] > NUM_COORDINATOR) )
+            if( myShortAddress.v[1] >= NUM_COORDINATOR || (destMSB >= NUM_COORDINATOR) || (FamilyTree[0] == 0 && FamilyTree[destMSB] >= NUM_COORDINATOR) )
             {
                 return 0xFF;
             }
@@ -2991,7 +3017,8 @@ START_ASSOCIATION_RESPONSE:
                     treeSteps = FindDepth(destMSB) - FindDepth(myShortAddress.v[1]);
                     break;
                 }
-                target = FamilyTree[target];   
+                target = FamilyTree[target];
+                    if (target >= NUM_COORDINATOR) return 0xFF;   
                 if( loopCheck++ > NUM_COORDINATOR )
                 {
                     break;
@@ -3010,7 +3037,8 @@ START_ASSOCIATION_RESPONSE:
                         treeSteps = FindDepth(myShortAddress.v[1]) - FindDepth(destMSB);
                         break;
                     }  
-                    target = FamilyTree[target];  
+                    target = FamilyTree[target];
+                    if (target >= NUM_COORDINATOR) return 0xFF;  
                     if( loopCheck++ > NUM_COORDINATOR )
                     {
                         break;
@@ -3033,6 +3061,7 @@ START_ASSOCIATION_RESPONSE:
                 for(j = 0; j < i; j++)
                 {
                     target = FamilyTree[target];
+                    if (target >= NUM_COORDINATOR) return 0xFF;
                 }    
                 if( RoutingTable[target/8] & (0x01 << (target % 8)) )
                 {
@@ -3048,6 +3077,7 @@ START_ASSOCIATION_RESPONSE:
                         for(j = 0; j < i; j++)
                         {
                             target = FamilyTree[target];
+                            if (target >= NUM_COORDINATOR) break;
                         }    
                         if( (target == destMSB) && (RoutingTable[k/8] & (0x01 << (k%8))) )
                         {
@@ -3061,6 +3091,7 @@ START_ASSOCIATION_RESPONSE:
                 for(j = 0; j < i; j++)
                 {
                     target = FamilyTree[target];
+                    if (target >= NUM_COORDINATOR) return 0xFF;
                 }
                 for(k = 0; k < NUM_COORDINATOR; k++)
                 {
@@ -3079,6 +3110,7 @@ START_ASSOCIATION_RESPONSE:
                         for(j = 0; j < i; j++)
                         {
                             target = FamilyTree[target];
+                            if (target >= NUM_COORDINATOR) break;
                         }    
                         if( target == destMSB )
                         {
@@ -3105,6 +3137,7 @@ START_ASSOCIATION_RESPONSE:
                     (RoutingTable[i/8] & (0x01 << (i % 8))) )
                 {
                     i = FamilyTree[i];
+                    if (i >= NUM_COORDINATOR) return 0xFF;
                     if( loopCheck++ > NUM_COORDINATOR )
                     {
                         break;
@@ -3115,6 +3148,7 @@ START_ASSOCIATION_RESPONSE:
             else
             {
                 i = FamilyTree[myShortAddress.v[1]];
+                if (i >= NUM_COORDINATOR) return 0xFF;
                 target = i;
                 loopCheck = 0;
                 while( (FamilyTree[i] != i) && (i != destMSB) )
@@ -3123,7 +3157,8 @@ START_ASSOCIATION_RESPONSE:
                     {
                         target = i;
                     }
-                    i = FamilyTree[i]; 
+                    i = FamilyTree[i];
+                    if (i >= NUM_COORDINATOR) return 0xFF; 
                     if( loopCheck++ > NUM_COORDINATOR )
                     {
                         break;
@@ -3162,12 +3197,12 @@ START_ASSOCIATION_RESPONSE:
             BYTE i;
             BYTE parentNode = ShortAddress.v[1];
             
-            if( parentNode > 0x7F )
+            if( parentNode >= NUM_COORDINATOR )
             {
                 return FALSE;
             }
             
-            if( FamilyTree[0] == 0 && FamilyTree[parentNode] > NUM_COORDINATOR )
+            if( FamilyTree[0] == 0 && FamilyTree[parentNode] >= NUM_COORDINATOR )
             {
                 // if the destination node has not join the network
                 return FALSE;
@@ -3252,7 +3287,7 @@ START_ASSOCIATION_RESPONSE:
                     
             // now routing
             parentNode = FindRoutingPath(ShortAddress.v[1]);
-            if( parentNode == 0xFF )
+            if( parentNode >= NUM_COORDINATOR )
             {
                 return FALSE;
             }
@@ -3477,8 +3512,16 @@ START_ASSOCIATION_RESPONSE:
                 }        
             }        
     
+#ifdef MIWI_PRO_ASYNC_TX
+            if (role == ROLE_PAN_COORDINATOR && AsyncIndirectPoll(index, packetType))
+                return;
+#endif
             for(i = 0; i < INDIRECT_MESSAGE_SIZE; i++)
             {
+#ifdef MIWI_PRO_ASYNC_TX
+                if (asyncIndirectOwned[i])
+                    continue;
+#endif
                 if( indirectMessages[i].flags.bits.isValid )
                 {
                     if( (indirectMessages[i].flags.bits.isBroadcast == 0) && 
@@ -3591,6 +3634,10 @@ START_ASSOCIATION_RESPONSE:
             
             for(i = 0; i < INDIRECT_MESSAGE_SIZE; i++)
             {
+#ifdef MIWI_PRO_ASYNC_TX
+                if (asyncIndirectOwned[i])
+                    continue;
+#endif
                 if( indirectMessages[i].flags.bits.isValid )
                 {        
                     if( indirectMessages[i].flags.bits.isBroadcast )
@@ -4727,6 +4774,11 @@ EndOfSearchLoop:
 #ifdef MIWI_PRO_ASYNC_TX
         directHead = directTail = directCount = directState = 0;
         directAckSeen = FALSE;
+        directStartWaiting = FALSE;
+#if defined(ENABLE_INDIRECT_MESSAGE)
+        memset(asyncIndirectOwned, 0, sizeof(asyncIndirectOwned));
+        asyncIndirectActive = asyncIndirectPending = 0xFF;
+#endif
         memset(&directStats, 0, sizeof(directStats));
 #endif
         MiWiPRONVMStatus.Val = 0;
@@ -5815,38 +5867,99 @@ void MiApp_WriteDataBuffer(const BYTE *buf, BYTE len)
  *
  *****************************************************************************************/  
 #ifdef MIWI_PRO_ASYNC_TX
-/* Only same-PAN, awake, directly attached children use this path.
- * Routing and indirect/sleeping delivery retain the legacy implementation. */
-BOOL MiWiPRO_CanQueueDirect(BYTE index)
+/* Existing direct-only API retains its original eligibility contract. */
+static BOOL AsyncPeerValid(BYTE index)
 {
     return index < CONNECTION_SIZE &&
         role == ROLE_PAN_COORDINATOR &&
         MiWiPROStateMachine.bits.memberOfNetwork &&
         ConnectionTable[index].status.bits.isValid &&
         ConnectionTable[index].status.bits.shortAddressValid &&
-        ConnectionTable[index].status.bits.isFamily &&
         ConnectionTable[index].PANID.Val == myPANID.Val &&
-        ConnectionTable[index].AltAddress.v[1] == myShortAddress.v[1] &&
-        ConnectionTable[index].AltAddress.v[0] < 0x80 &&
+        ConnectionTable[index].AltAddress.v[1] < NUM_COORDINATOR &&
+        ConnectionTable[index].AltAddress.v[0] != 0x80 &&
         ConnectionTable[index].AltAddress.Val != myShortAddress.Val;
 }
 
-BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE length)
+BOOL MiWiPRO_CanQueueDirect(BYTE index)
+{
+    return AsyncPeerValid(index) &&
+        ConnectionTable[index].status.bits.isFamily &&
+        ConnectionTable[index].AltAddress.v[1] == myShortAddress.v[1] &&
+        ConnectionTable[index].AltAddress.v[0] < 0x80;
+}
+
+static BOOL AsyncPeerMatches(DIRECT_TX_ENTRY *entry)
+{
+    return AsyncPeerValid(entry->connectionIndex) &&
+        ConnectionTable[entry->connectionIndex].AltAddress.Val == entry->address.Val &&
+        memcmp(ConnectionTable[entry->connectionIndex].Address, entry->peerEui,
+               MY_ADDRESS_LENGTH) == 0 &&
+        entry->pan.Val == myPANID.Val && entry->localAddress.Val == myShortAddress.Val;
+}
+
+BOOL MiWiPRO_QueueUnicast(BYTE index, BOOL secure, const BYTE *payload, BYTE length)
 {
     DIRECT_TX_ENTRY *entry;
     BYTE i;
-    if (!MiWiPRO_CanQueueDirect(index) || payload == NULL ||
+#if defined(ENABLE_INDIRECT_MESSAGE)
+    BYTE reserved, pos;
+#endif
+    if (!AsyncPeerValid(index) || payload == NULL ||
         length == 0 || length > TX_BUFFER_SIZE || directCount == MIWI_ASYNC_TX_DEPTH)
     {
         ++directStats.rejected;
         return FALSE;
     }
+    /* Local destinations must be actual children; 0x80 is reserved. */
+    if (ConnectionTable[index].AltAddress.v[1] == myShortAddress.v[1] &&
+        (!ConnectionTable[index].status.bits.isFamily ||
+         ConnectionTable[index].AltAddress.v[0] == 0x80))
+    {
+        ++directStats.rejected;
+        return FALSE;
+    }
+#if !defined(ENABLE_INDIRECT_MESSAGE)
+    if (ConnectionTable[index].AltAddress.v[0] > 0x80 &&
+        ConnectionTable[index].AltAddress.v[1] == myShortAddress.v[1])
+    {
+        ++directStats.rejected;
+        return FALSE;
+    }
+#endif
+#if defined(ENABLE_INDIRECT_MESSAGE)
+    if (ConnectionTable[index].AltAddress.v[1] == myShortAddress.v[1] &&
+        ConnectionTable[index].AltAddress.v[0] > 0x80)
+    {
+        reserved = 0;
+        for (i = 0; i < INDIRECT_MESSAGE_SIZE; ++i)
+            if (indirectMessages[i].flags.bits.isValid)
+                ++reserved;
+        pos = directHead;
+        for (i = 0; i < directCount; ++i)
+        {
+            if (directTx[pos].address.v[1] == myShortAddress.v[1] &&
+                directTx[pos].address.v[0] > 0x80)
+                ++reserved;
+            if (++pos == MIWI_ASYNC_TX_DEPTH)
+                pos = 0;
+        }
+        if (reserved >= INDIRECT_MESSAGE_SIZE)
+        {
+            ++directStats.indirectFull;
+            ++directStats.rejected;
+            return FALSE;
+        }
+    }
+#endif
     entry = &directTx[directTail];
     entry->connectionIndex = index;
     entry->retries = 0;
+    entry->routeHop = 0xFF;
     entry->pan.Val = myPANID.Val;
     entry->address.Val = ConnectionTable[index].AltAddress.Val;
     entry->localAddress.Val = myShortAddress.Val;
+    memcpy(entry->peerEui, ConnectionTable[index].Address, MY_ADDRESS_LENGTH);
     entry->secure = secure;
     entry->length = length;
     for (i = 0; i < length; ++i)
@@ -5857,8 +5970,196 @@ BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE leng
     ++directStats.queuedTotal;
     if (directCount > directStats.peak)
         directStats.peak = directCount;
-    return TRUE; /* accepted into FIFO, not delivered */
+    return TRUE;
 }
+
+BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE length)
+{
+    if (!MiWiPRO_CanQueueDirect(index))
+    {
+        ++directStats.rejected;
+        return FALSE;
+    }
+    return MiWiPRO_QueueUnicast(index, secure, payload, length);
+}
+
+/* Match legacy routing failure policy without synchronous EEPROM writes. */
+static void AsyncRouteFailure(BYTE hop)
+{
+    BYTE i;
+    if (hop >= NUM_COORDINATOR)
+        return;
+    if (RouterFailures[hop] < MAX_ROUTING_FAILURE)
+        ++RouterFailures[hop];
+    if (RouterFailures[hop] >= MAX_ROUTING_FAILURE)
+    {
+        RouterFailures[hop] = 0;
+        RoutingTable[hop/8] &= (BYTE)~(1u << (hop % 8));
+        for (i = 0; i < NUM_COORDINATOR/8; ++i)
+            NeighborRoutingTable[hop][i] = 0;
+        MiWiPRONVMStatus.bits.saveRoutingTable = 1;
+        MiWiPRONVMStatus.bits.saveNeighborTable = 1;
+        MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
+        backgroundTaskTick = MiWi_TickGet();
+    }
+}
+
+#if defined(ENABLE_INDIRECT_MESSAGE)
+static BOOL AsyncIndirectStore(DIRECT_TX_ENTRY *entry)
+{
+    BYTE i;
+    INDIRECT_MESSAGE *message;
+    for (i = 0; i < INDIRECT_MESSAGE_SIZE; ++i)
+    {
+        message = &indirectMessages[i];
+        if (!message->flags.bits.isValid)
+        {
+            message->flags.Val = 0;
+            message->flags.bits.isAltAddr = 1;
+            message->flags.bits.isSecured = entry->secure;
+            message->DestPANID.Val = entry->pan.Val;
+            memcpy(message->DestAddress, entry->address.v, 2);
+            message->PayLoadSize = entry->length + MIWI_PRO_HEADER_LEN;
+            memcpy(message->PayLoad, directFrame, message->PayLoadSize);
+            message->TickStart = MiWi_TickGet();
+            asyncIndirectPeer[i] = entry->connectionIndex;
+            memcpy(asyncIndirectEui[i], entry->peerEui, MY_ADDRESS_LENGTH);
+            asyncIndirectOwned[i] = TRUE;
+            message->flags.bits.isValid = 1;
+            ++directStats.indirectStored;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL AsyncIndirectValid(BYTE slot)
+{
+    BYTE peer;
+    INDIRECT_MESSAGE *message;
+    peer = asyncIndirectPeer[slot];
+    message = &indirectMessages[slot];
+    return asyncIndirectOwned[slot] && message->flags.bits.isValid &&
+        AsyncPeerValid(peer) && ConnectionTable[peer].status.bits.isFamily &&
+        ConnectionTable[peer].AltAddress.v[1] == myShortAddress.v[1] &&
+        ConnectionTable[peer].AltAddress.v[0] > 0x80 &&
+        message->DestPANID.Val == myPANID.Val &&
+        memcmp(message->DestAddress, ConnectionTable[peer].AltAddress.v, 2) == 0 &&
+        memcmp(asyncIndirectEui[slot], ConnectionTable[peer].Address, MY_ADDRESS_LENGTH) == 0 &&
+        message->PayLoad[8] == myShortAddress.v[0] &&
+        message->PayLoad[9] == myShortAddress.v[1];
+}
+
+static void AsyncIndirectClear(BYTE slot)
+{
+    indirectMessages[slot].flags.Val = 0;
+    asyncIndirectOwned[slot] = FALSE;
+}
+
+/* Called from the existing data-request path after the legacy time-sync
+ * prefix has been prepared. Never retain a pointer into the RX bank. */
+static BOOL AsyncIndirectPoll(BYTE index, BYTE packetType)
+{
+    BYTE i, selected;
+    MIWI_TICK now;
+    selected = 0xFF;
+    now = MiWi_TickGet();
+    for (i = 0; i < INDIRECT_MESSAGE_SIZE; ++i)
+    {
+        if (!asyncIndirectOwned[i] || asyncIndirectPeer[i] != index)
+            continue;
+        if (i == asyncIndirectActive)
+            return TRUE;
+        if (!AsyncIndirectValid(i) ||
+            MiWi_TickGetDiff(now, indirectMessages[i].TickStart) > INDIRECT_MESSAGE_TIMEOUT)
+        {
+            if (asyncIndirectPending == i)
+                asyncIndirectPending = 0xFF;
+            AsyncIndirectClear(i);
+            ++directStats.indirectExpired;
+            continue;
+        }
+        if (selected == 0xFF ||
+            MiWi_TickGetDiff(now, indirectMessages[i].TickStart) >
+            MiWi_TickGetDiff(now, indirectMessages[selected].TickStart))
+            selected = i;
+    }
+    if (selected == 0xFF)
+        return FALSE;
+    /* One pending poll snapshot; a different child's outstanding window
+     * is not overwritten. The unserved child can poll again. */
+    if (asyncIndirectPending != 0xFF && asyncIndirectPending != selected)
+    {
+        ++directStats.indirectDeferred;
+        return TRUE;
+    }
+    asyncIndirectPending = selected;
+    asyncIndirectPollTick = now;
+    asyncIndirectType = packetType;
+    if (TxData > 5)
+    {
+        asyncIndirectPending = 0xFF;
+        ++directStats.indirectDeferred;
+        return TRUE;
+    }
+    asyncIndirectLength = TxData;
+    memcpy(asyncIndirectFrame, TxBuffer, TxData);
+    memcpy(asyncIndirectFrame + TxData, indirectMessages[selected].PayLoad,
+           indirectMessages[selected].PayLoadSize);
+    asyncIndirectLength += indirectMessages[selected].PayLoadSize;
+    return TRUE;
+}
+
+/* Separate poll mailbox shares the same MAC owner. Sleep traffic does not
+ * occupy the ordinary FIFO while the child is asleep. */
+static BOOL AsyncIndirectTask(void)
+{
+    BYTE slot, result;
+    INDIRECT_MESSAGE *message;
+    if (asyncIndirectActive != 0xFF)
+    {
+        result = MRF24J40_PollTx();
+        if (result == MRF_TX_PENDING)
+            return TRUE;
+        MRF24J40_ReleaseTx();
+        slot = asyncIndirectActive;
+        asyncIndirectActive = 0xFF;
+        if (result == MRF_TX_OK)
+        {
+            ++directStats.indirectMacOK;
+            AsyncIndirectClear(slot);
+        }
+        else
+        {
+            ++directStats.indirectMacFailed;
+            /* Explicit failure may retry at next poll; uncertain timeout
+             * is retired rather than risking a duplicate application command. */
+            if (result != MRF_TX_FAILED)
+                AsyncIndirectClear(slot);
+        }
+        return TRUE;
+    }
+    if (asyncIndirectPending == 0xFF || directState == DIRECT_TX_MAC)
+        return FALSE;
+    slot = asyncIndirectPending;
+    if (!AsyncIndirectValid(slot) ||
+        MiWi_TickGetDiff(MiWi_TickGet(), asyncIndirectPollTick) > RFD_DATA_WAIT)
+    {
+        asyncIndirectPending = 0xFF;
+        ++directStats.indirectDeferred;
+        return FALSE;
+    }
+    message = &indirectMessages[slot];
+    if (MRF24J40_StartAsyncTx(message->DestAddress, message->DestPANID,
+                              message->flags.bits.isSecured, asyncIndirectType,
+                              asyncIndirectFrame, asyncIndirectLength))
+    {
+        asyncIndirectActive = slot;
+        asyncIndirectPending = 0xFF;
+    }
+    return TRUE;
+}
+#endif
 
 static void DirectTxAdvance(void)
 {
@@ -5867,6 +6168,7 @@ static void DirectTxAdvance(void)
     --directCount;
     directState = DIRECT_TX_IDLE;
     directAckSeen = FALSE;
+    directStartWaiting = FALSE;
 }
 
 /* Called from the cooperative application loop, never from the ISR.
@@ -5875,7 +6177,12 @@ void MiWiPRO_DirectTxTask(void)
 {
     DIRECT_TX_ENTRY *entry;
     BYTE i, result;
+    WORD_VAL nextHop;
 
+#if defined(ENABLE_INDIRECT_MESSAGE)
+    if (AsyncIndirectTask())
+        return;
+#endif
     if (directCount == 0)
         return;
     entry = &directTx[directHead];
@@ -5887,14 +6194,18 @@ void MiWiPRO_DirectTxTask(void)
         MRF24J40_ReleaseTx();
         /* A matching network ACK proves delivery even if the radio missed
          * the lower-layer ACK. Do not retransmit that message. */
-        if (directAckRequired && directAckSeen)
+        if (directAckRequired && directAckSeen && entry->address.v[0] < 0x80)
         {
+            if (entry->routeHop < NUM_COORDINATOR)
+                RouterFailures[entry->routeHop] = 0;
             ++directStats.delivered;
             DirectTxAdvance();
             return;
         }
         if (result != MRF_TX_OK)
         {
+            if (result == MRF_TX_FAILED)
+                AsyncRouteFailure(entry->routeHop);
             /* Hardware already retries. Permit one additional attempt on
              * explicit MAC failure, but never retry uncertain ACK timeouts. */
             if (result == MRF_TX_FAILED && entry->retries < MIWI_ASYNC_TX_MAC_RETRIES)
@@ -5903,6 +6214,7 @@ void MiWiPRO_DirectTxTask(void)
                 ++directStats.retries;
                 directState = DIRECT_TX_IDLE;
                 directAckSeen = FALSE;
+                directStartWaiting = FALSE;
                 return;
             }
             if (result == MRF_TX_TIMEOUT)
@@ -5912,9 +6224,20 @@ void MiWiPRO_DirectTxTask(void)
             DirectTxAdvance();
             return;
         }
+        if (entry->routeHop < NUM_COORDINATOR)
+            RouterFailures[entry->routeHop] = 0;
+        if (entry->address.v[0] > 0x80)
+        {
+            ++directStats.routedSleepHopOK;
+            DirectTxAdvance();
+            return;
+        }
         if (!directAckRequired)
         {
-            ++directStats.delivered;
+            if (entry->routeHop < NUM_COORDINATOR)
+                ++directStats.routedHopOK;
+            else
+                ++directStats.delivered;
             DirectTxAdvance();
             return;
         }
@@ -5937,9 +6260,9 @@ void MiWiPRO_DirectTxTask(void)
     }
 
     /* A queued destination can disappear or be reassigned before sending. */
-    if (!MiWiPRO_CanQueueDirect(entry->connectionIndex) ||
-        ConnectionTable[entry->connectionIndex].AltAddress.Val != entry->address.Val ||
-        entry->pan.Val != myPANID.Val || entry->localAddress.Val != myShortAddress.Val)
+    if (!AsyncPeerMatches(entry) ||
+        (entry->address.v[1] == myShortAddress.v[1] &&
+         !ConnectionTable[entry->connectionIndex].status.bits.isFamily))
     {
         ++directStats.stale;
         DirectTxAdvance();
@@ -5963,11 +6286,55 @@ void MiWiPRO_DirectTxTask(void)
     for (i = 0; i < entry->length; ++i)
         directFrame[MIWI_PRO_HEADER_LEN + i] = entry->payload[i];
 
-    if (MRF24J40_StartDirectTx(entry->address.v, entry->pan, entry->secure,
+    nextHop.Val = entry->address.Val;
+    entry->routeHop = 0xFF;
+    if (entry->address.v[1] == myShortAddress.v[1])
+    {
+#if defined(ENABLE_INDIRECT_MESSAGE)
+        if (entry->address.v[0] > 0x80)
+        {
+            if (AsyncIndirectStore(entry))
+                ++MiWiPROSeqNum;
+            else
+                ++directStats.indirectFull;
+            DirectTxAdvance();
+            return;
+        }
+#endif
+    }
+    else
+    {
+        entry->routeHop = FindRoutingPath(entry->address.v[1]);
+        if (entry->routeHop >= NUM_COORDINATOR ||
+            entry->routeHop == myShortAddress.v[1] ||
+            !(RoutingTable[entry->routeHop/8] & (1u << (entry->routeHop % 8))))
+        {
+            ++directStats.noRoute;
+            DirectTxAdvance();
+            return;
+        }
+        nextHop.v[0] = 0;
+        nextHop.v[1] = entry->routeHop;
+    }
+
+    if (MRF24J40_StartDirectTx(nextHop.v, entry->pan, entry->secure,
                               directFrame, entry->length + MIWI_PRO_HEADER_LEN))
     {
         ++MiWiPROSeqNum;
+        if (entry->routeHop < NUM_COORDINATOR)
+            ++directStats.routedStarted;
         directState = DIRECT_TX_MAC;
+        directStartWaiting = FALSE;
+    }
+    else if (!directStartWaiting)
+    {
+        directStartWaiting = TRUE;
+        directStartTick = MiWi_TickGet();
+    }
+    else if (MiWi_TickGetDiff(MiWi_TickGet(), directStartTick) > MIWI_PRO_ACK_TIMEOUT)
+    {
+        ++directStats.macTimeout;
+        DirectTxAdvance();
     }
 }
 
