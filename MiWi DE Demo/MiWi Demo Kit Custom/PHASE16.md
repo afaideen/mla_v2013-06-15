@@ -41,7 +41,18 @@ The legacy synchronous NVM API, SPIPut/SPIGet hardware polling, and WIP polling 
 - Existing mspiEepromMaskMaxTicks measurement excludes the final restore helper overhead. Use GPIO/logic-analyzer measurements to validate actual mask duration.
 - Target acceptance: measure active-low IRQ and both CS pins, inject simultaneous TX/RX/SEC traffic and bursts during EEPROM writes; inspect pending IRQ counters, sequence gaps, absence of software-only IRQ storm and correct delivery/recovery. Confirm no radio fault re-enables INT2 prematurely.
 
+## Phase 16.7 bounded fault handling and recovery
+- Shared SPI1 EEPROM transfers now have a 100 us CP0 deadline per byte (including TX-ready and RX-ready), detect overflow/stale RX, terminate the failed command with EEPROM CS high, and request the existing radio SPI recovery. An already latched radio fault prevents starting an EEPROM command.
+- Synchronous and cooperative WIP polling use an elapsed 20 ms CP0 deadline, with short polling delays outside the RF mask. A delayed cooperative task only times out if WIP is still asserted. No transport retries on potentially partial writes.
+- Every page write checks WEL before WRITE, waits for WIP clear, then verifies the actual bytes by readback. Cooperative processing adds separate WEL and VERIFY states, retaining at most one SPI command per call. The completed counter advances only after verification of all pages; nvmAsyncFailed counts aborted accepted jobs.
+- The target exposes NVMReadChecked/NVMWriteChecked and a sticky NVMFaultActive status. Legacy void wrappers retain ABI; on fault a read leaves the incomplete page unchanged (earlier pages may already have been copied). Future NVM operations and async schedules are rejected until reset/service. Debug counters: nvmFaultCode (1 SPI, 2 WIP, 3 WEL, 4 verify), nvmFaults, nvmAsyncFailed, mspiEepromSpiTimeouts, mspiEepromSpiOverflows.
+- Startup/restore and factory reset stop on failure rather than claiming success; secure radio TX is refused after a persistence fault, including a failed frame-counter checkpoint. Established non-secure radio operation can continue after successful SPI recovery. A radio IRQ that remains low for eight consecutive empty/unhandled snapshots without a genuine pending edge or handled status escalates to existing radio recovery (radioIrqStuckFaults). Handled status or a sampled high pin resets that run.
+- Timing defaults are conservative implementation choices; confirm the 25AA02E48 device, core clock and margins on target. Readback verifies bytes, not power-failure atomicity; no persistent fault journal or atomic multi-page update was introduced. An ambiguous write requires service; reset alone cannot prove stored state valid.
+- Test on reserved EEPROM locations, not factory EUI or live network records. Inject WIP stuck, failed WEL, readback mismatch, SPI TX/RX stall and repeated empty held-low IRQ; verify CS release, INT2 recovery, no false completion, then inspect per-child gaps.
+
 ## Host verification
+- python3 tests/test_eeprom_transport.py (actual byte transport with simulated SPI1 status, timeout/overflow and wrap)
+
 Run from this directory:
 - python3 tests/test_eeprom_transactions.py (legacy and actual target feature-selection variants)
 - python3 tests/test_rf_irq_coordination.py (actual ISR body with mock status/IRQ, simultaneous TX/RX/SEC, edge preservation and bounded tail retry)

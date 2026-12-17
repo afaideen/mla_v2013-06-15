@@ -65,13 +65,53 @@ volatile DWORD mspiEepromTransactions;
 volatile DWORD mspiEepromMaskMaxTicks;
 volatile DWORD mspiEepromPendingIrqs;
 
+volatile DWORD mspiEepromSpiTimeouts, mspiEepromSpiOverflows;
+
+/* PHASE16.7 EEPROM TRANSFER BEGIN */
+#define EEPROM_SPI_TIMEOUT_TICKS ((DWORD)(CLOCK_FREQ / 2UL / 10000UL))
+BOOL MSPI_EepromTransfer(MSPI_EEPROM_TRANSACTION *transaction, BYTE tx, BYTE *rx)
+{
+    DWORD start = (DWORD)_CP0_GET_COUNT();
+    BYTE received;
+    if (transaction->failed) return FALSE;
+    if (SPI1STATbits.SPIROV || SPI1STATbits.SPIRBF) goto overflow;
+    while (!SPI1STATbits.SPITBE)
+    {
+        if (SPI1STATbits.SPIROV) goto overflow;
+        if ((DWORD)((DWORD)_CP0_GET_COUNT() - start) >= EEPROM_SPI_TIMEOUT_TICKS)
+            goto timeout;
+    }
+    SPI1BUF = tx;
+    while (!SPI1STATbits.SPIRBF)
+    {
+        if (SPI1STATbits.SPIROV) goto overflow;
+        if ((DWORD)((DWORD)_CP0_GET_COUNT() - start) >= EEPROM_SPI_TIMEOUT_TICKS)
+            goto timeout;
+    }
+    if (SPI1STATbits.SPIROV) goto overflow;
+    received = (BYTE)SPI1BUF;
+    if (rx) *rx = received;
+    return TRUE;
+overflow:
+    ++mspiEepromSpiOverflows;
+    transaction->failed = TRUE;
+    return FALSE;
+timeout:
+    ++mspiEepromSpiTimeouts;
+    transaction->failed = TRUE;
+    return FALSE;
+}
+/* PHASE16.7 EEPROM TRANSFER END */
+
 /* PHASE16 EEPROM GUARD BEGIN */
 void MSPI_EepromBegin(MSPI_EEPROM_TRANSACTION *transaction)
 {
+    transaction->failed = FALSE;
     transaction->savedRFIE = RFIE;
     RFIE = 0;
     transaction->startTick = (DWORD)_CP0_GET_COUNT();
-    MAC_nCS = 0;
+    if (MRF24J40_SpiFaultActive()) transaction->failed = TRUE;
+    else MAC_nCS = 0;
 }
 
 void MSPI_EepromEnd(const MSPI_EEPROM_TRANSACTION *transaction)
@@ -87,6 +127,7 @@ void MSPI_EepromEnd(const MSPI_EEPROM_TRANSACTION *transaction)
     elapsed = (DWORD)((DWORD)_CP0_GET_COUNT() - transaction->startTick);
     if (elapsed > mspiEepromMaskMaxTicks)
         mspiEepromMaskMaxTicks = elapsed;
+    if (transaction->failed) MRF24J40_NotifySharedSpiFault();
     MRF24J40_RestoreInterrupt(transaction->savedRFIE);
 }
 /* PHASE16 EEPROM GUARD END */

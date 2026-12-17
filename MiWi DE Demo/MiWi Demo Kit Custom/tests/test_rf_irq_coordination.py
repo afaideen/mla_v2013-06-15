@@ -95,6 +95,18 @@ int main(void)
     assert(!RFIE && !RFIF);
     MRF24J40_RestoreInterrupt(1);
     assert(!RFIE);
+    /* Stuck low with no status progress escalates after the bounded run. */
+    faultOnRead=0; radioSpiFault=FALSE; RFIE=1; RF_INT_PIN=0; status=0;
+    radioIrqEmptyRun=0;
+    for (j=0;j<RADIO_IRQ_EMPTY_LIMIT;++j)
+    {
+        RadioIrqPoll();
+        assert(RFIF);
+        InterruptHandling();
+        assert(!RFIF);
+    }
+    assert(radioSpiFault && !RFIE && radioIrqStuckFaults==1);
+    puts("PASS: stuck-low empty IRQ escalation");
     puts("PASS: actual INT2 handler, simultaneous TX/RX/SEC, tail budget, empty status, new edge and fault exit");
     return 0;
 }

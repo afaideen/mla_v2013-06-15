@@ -51,6 +51,10 @@
     #include "WirelessProtocols/MSPI.h"
     #include "MSPI_EEPROM.h"
     #include "NVMAsync.h"
+    #include "NVMFault.h"
+    #if defined(NVM_FAULT_ENABLED)
+        #include <cp0defs.h>
+    #endif
     #include "WirelessProtocols/Console.h"
     #include "ConfigApp.h"
     #include "TCPIP Stack/Delay.h" //#include "TimeDelay.h"
@@ -155,86 +159,144 @@
 
         #if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
         /* PHASE16 EEPROM NVM BEGIN */
-        /* Foreground only. Each status, read or write command owns SPI1 only
-         * until EEPROM CS returns high. The WIP polling delay never holds
-         * the radio interrupt disabled. Keep the legacy synchronous API. */
-        static void NVMAddress(BYTE opcode, WORD addr)
+        /* Foreground only; each command releases CS and restores IRQ ownership.
+         * No retries after uncertain writes. Sticky until explicit reset/service. */
+        #define NVM_WIP_TIMEOUT_TICKS ((DWORD)(CLOCK_FREQ / 2UL / 50UL))
+        volatile BYTE nvmFaultCode;
+        volatile DWORD nvmFaults;
+        static BYTE nvmReadBuffer[NVM_PAGE_SIZE];
+
+        BOOL NVMFaultActive(void) { return nvmFaultCode != NVM_FAULT_NONE; }
+        static BOOL NVMFail(BYTE code)
+        {
+            if (!NVMFaultActive()) { nvmFaultCode = code; ++nvmFaults; }
+            return FALSE;
+        }
+
+        static void NVMAddress(MSPI_EEPROM_TRANSACTION *t, BYTE opcode, WORD addr)
         {
             #if MCHP_EEPROM < MCHP_4KBIT
-                EESPIPut(opcode);
-                EESPIPut((BYTE)addr);
+                MSPI_EepromTransfer(t, opcode, 0);
             #elif MCHP_EEPROM == MCHP_4KBIT
-                EESPIPut((BYTE)(opcode | ((addr > 0xFF) ? 0x08 : 0)));
-                EESPIPut((BYTE)addr);
+                MSPI_EepromTransfer(t, (BYTE)(opcode | ((addr > 0xFF) ? 0x08 : 0)), 0);
             #else
-                EESPIPut(opcode);
-                EESPIPut((BYTE)(addr >> 8));
-                EESPIPut((BYTE)addr);
+                MSPI_EepromTransfer(t, opcode, 0);
+                MSPI_EepromTransfer(t, (BYTE)(addr >> 8), 0);
             #endif
+            MSPI_EepromTransfer(t, (BYTE)addr, 0);
         }
 
-        static BYTE NVMReadStatus(void)
+        static BOOL NVMEnd(MSPI_EEPROM_TRANSACTION *t)
         {
-            MSPI_EEPROM_TRANSACTION transaction;
+            MSPI_EepromEnd(t);
+            if (t->failed) return NVMFail(NVM_FAULT_SPI);
+            return TRUE;
+        }
+
+        static BOOL NVMReadStatus(BYTE *status)
+        {
+            MSPI_EEPROM_TRANSACTION t;
+            MSPI_EepromBegin(&t);
+            MSPI_EepromTransfer(&t, SPI_RD_STATUS, 0);
+            MSPI_EepromTransfer(&t, 0, status);
+            return NVMEnd(&t);
+        }
+
+        static BOOL NVMCheckBusy(BYTE status, DWORD start)
+        {
+            if ((status & 1) &&
+                (DWORD)((DWORD)_CP0_GET_COUNT() - start) >= NVM_WIP_TIMEOUT_TICKS)
+                return NVMFail(NVM_FAULT_WIP);
+            return TRUE;
+        }
+
+        static BOOL NVMWaitReady(void)
+        {
             BYTE status;
-            MSPI_EepromBegin(&transaction);
-            EESPIPut(SPI_RD_STATUS);
-            status = EESPIGet();
-            MSPI_EepromEnd(&transaction);
-            return status;
+            DWORD start = (DWORD)_CP0_GET_COUNT();
+            do {
+                Delay10us(1);
+                if (!NVMReadStatus(&status) || !NVMCheckBusy(status, start)) return FALSE;
+            } while (status & 1);
+            return TRUE;
         }
 
-        static void NVMWaitReady(void)
+        static BOOL NVMWriteEnable(void)
         {
-            /* A synchronous wait is retained until the later persistence
-             * state machine and error propagation are implemented. */
-            do
-            {
-                Delay10us(1);
-            } while (NVMReadStatus() & 0x01);
+            MSPI_EEPROM_TRANSACTION t;
+            MSPI_EepromBegin(&t);
+            MSPI_EepromTransfer(&t, SPI_EN_WRT, 0);
+            return NVMEnd(&t);
+        }
+
+        static BOOL NVMCheckWEL(void)
+        {
+            BYTE status;
+            if (!NVMReadStatus(&status)) return FALSE;
+            if ((status & 3) != 2) return NVMFail(NVM_FAULT_WEL);
+            return TRUE;
+        }
+
+        static BOOL NVMReadPage(WORD addr, WORD count)
+        {
+            MSPI_EEPROM_TRANSACTION t;
+            WORD i;
+            MSPI_EepromBegin(&t);
+            NVMAddress(&t, SPI_READ, addr);
+            for (i = 0; i < count && !t.failed; ++i)
+                MSPI_EepromTransfer(&t, 0, &nvmReadBuffer[i]);
+            return NVMEnd(&t);
+        }
+
+        static BOOL NVMWritePage(const BYTE *source, WORD addr, WORD count)
+        {
+            MSPI_EEPROM_TRANSACTION t;
+            WORD i;
+            MSPI_EepromBegin(&t);
+            NVMAddress(&t, SPI_WRITE, addr);
+            for (i = 0; i < count && !t.failed; ++i)
+                MSPI_EepromTransfer(&t, source[i], 0);
+            return NVMEnd(&t);
+        }
+
+        static BOOL NVMVerifyPage(const BYTE *source, WORD addr, WORD count)
+        {
+            WORD i;
+            if (!NVMReadPage(addr, count)) return FALSE;
+            for (i = 0; i < count; ++i)
+                if (source[i] != nvmReadBuffer[i]) return NVMFail(NVM_FAULT_VERIFY);
+            return TRUE;
         }
 
         #if defined(NVM_ASYNC_ENABLED)
         /* PHASE16.4 NVM ASYNC BEGIN */
-        /* One owned snapshot, no pointers into mutable protocol tables.
-         * States advance at most one EEPROM SPI transaction per task call. */
-        enum
-        {
-            NVM_ASYNC_IDLE = 0,
-            NVM_ASYNC_WAIT_READY,
-            NVM_ASYNC_WREN,
-            NVM_ASYNC_WRITE,
-            NVM_ASYNC_WAIT_PAGE
-        };
+        enum { NVM_ASYNC_IDLE, NVM_ASYNC_WAIT_READY, NVM_ASYNC_WREN,
+               NVM_ASYNC_CHECK_WEL, NVM_ASYNC_WRITE, NVM_ASYNC_WAIT_PAGE,
+               NVM_ASYNC_VERIFY };
         static BYTE nvmAsyncState;
         static BYTE nvmAsyncData[TOTAL_NVM_BYTES];
-        static WORD nvmAsyncAddr, nvmAsyncRemaining, nvmAsyncOffset;
-        static WORD nvmAsyncChunk;
-        volatile DWORD nvmAsyncAccepted, nvmAsyncCompleted, nvmAsyncRejected;
+        static WORD nvmAsyncAddr, nvmAsyncRemaining, nvmAsyncOffset, nvmAsyncChunk;
+        static DWORD nvmAsyncWaitStart;
+        volatile DWORD nvmAsyncAccepted, nvmAsyncCompleted, nvmAsyncRejected, nvmAsyncFailed;
         volatile DWORD nvmAsyncBusyPolls, nvmAsyncPages, nvmAsyncFlushes;
 
-        BOOL NVMAsyncBusy(void)
-        {
-            return nvmAsyncState != NVM_ASYNC_IDLE;
-        }
+        BOOL NVMAsyncBusy(void) { return nvmAsyncState != NVM_ASYNC_IDLE; }
 
         BOOL NVMAsyncSchedule(const BYTE *source, WORD addr, WORD count)
         {
             WORD i;
-            /* Subtraction avoids overflow when checking range. Protect the
-             * factory EUI area on this board from deferred table writes. */
-            if (NVMAsyncBusy() || !source || !count ||
+            if (NVMFaultActive() || NVMAsyncBusy() || !source || !count ||
                 addr >= EEPROM_MAC_ADDR || count > (WORD)(EEPROM_MAC_ADDR - addr) ||
                 count > (WORD)sizeof(nvmAsyncData))
             {
                 ++nvmAsyncRejected;
                 return FALSE;
             }
-            for (i = 0; i < count; ++i)
-                nvmAsyncData[i] = source[i];
+            for (i = 0; i < count; ++i) nvmAsyncData[i] = source[i];
             nvmAsyncAddr = addr;
             nvmAsyncRemaining = count;
             nvmAsyncOffset = 0;
+            nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
             nvmAsyncState = NVM_ASYNC_WAIT_READY;
             ++nvmAsyncAccepted;
             return TRUE;
@@ -242,134 +304,117 @@
 
         void NVMAsyncTask(void)
         {
-            MSPI_EEPROM_TRANSACTION transaction;
-            WORD i;
-
+            BYTE status;
             if (!NVMAsyncBusy()) return;
-            /* A bounded CS-high margin (10 us) outside RF interrupt masking.
-             * No WIP wait loop, even if EEPROM stays busy. */
+            if (NVMFaultActive()) goto failed;
             Delay10us(1);
             switch (nvmAsyncState)
             {
                 case NVM_ASYNC_WAIT_READY:
-                    if (NVMReadStatus() & 0x01)
-                        ++nvmAsyncBusyPolls;
-                    else
-                        nvmAsyncState = NVM_ASYNC_WREN;
+                case NVM_ASYNC_WAIT_PAGE:
+                    if (!NVMReadStatus(&status) || !NVMCheckBusy(status, nvmAsyncWaitStart))
+                        goto failed;
+                    if (status & 1) ++nvmAsyncBusyPolls;
+                    else nvmAsyncState = (nvmAsyncState == NVM_ASYNC_WAIT_READY) ?
+                        NVM_ASYNC_WREN : NVM_ASYNC_VERIFY;
                     break;
                 case NVM_ASYNC_WREN:
-                    MSPI_EepromBegin(&transaction);
-                    EESPIPut(SPI_EN_WRT);
-                    MSPI_EepromEnd(&transaction);
+                    if (!NVMWriteEnable()) goto failed;
+                    nvmAsyncState = NVM_ASYNC_CHECK_WEL;
+                    break;
+                case NVM_ASYNC_CHECK_WEL:
+                    if (!NVMCheckWEL()) goto failed;
                     nvmAsyncState = NVM_ASYNC_WRITE;
                     break;
                 case NVM_ASYNC_WRITE:
-                    nvmAsyncChunk = NVM_PAGE_SIZE -
-                        (nvmAsyncAddr & (NVM_PAGE_SIZE - 1));
-                    if (nvmAsyncChunk > nvmAsyncRemaining)
-                        nvmAsyncChunk = nvmAsyncRemaining;
-                    MSPI_EepromBegin(&transaction);
-                    NVMAddress(SPI_WRITE, nvmAsyncAddr);
-                    for (i = 0; i < nvmAsyncChunk; ++i)
-                        EESPIPut(nvmAsyncData[nvmAsyncOffset + i]);
-                    MSPI_EepromEnd(&transaction);
-                    ++nvmAsyncPages;
+                    nvmAsyncChunk = NVM_PAGE_SIZE - (nvmAsyncAddr & (NVM_PAGE_SIZE - 1));
+                    if (nvmAsyncChunk > nvmAsyncRemaining) nvmAsyncChunk = nvmAsyncRemaining;
+                    if (!NVMWritePage(nvmAsyncData + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
+                        goto failed;
+                    nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
                     nvmAsyncState = NVM_ASYNC_WAIT_PAGE;
                     break;
-                case NVM_ASYNC_WAIT_PAGE:
-                    if (NVMReadStatus() & 0x01)
-                        ++nvmAsyncBusyPolls;
-                    else
-                    {
-                        nvmAsyncAddr += nvmAsyncChunk;
-                        nvmAsyncOffset += nvmAsyncChunk;
-                        nvmAsyncRemaining -= nvmAsyncChunk;
-                        if (nvmAsyncRemaining)
-                            nvmAsyncState = NVM_ASYNC_WREN;
-                        else
-                        {
-                            nvmAsyncState = NVM_ASYNC_IDLE;
-                            ++nvmAsyncCompleted;
-                        }
-                    }
+                case NVM_ASYNC_VERIFY:
+                    if (!NVMVerifyPage(nvmAsyncData + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
+                        goto failed;
+                    ++nvmAsyncPages;
+                    nvmAsyncAddr += nvmAsyncChunk;
+                    nvmAsyncOffset += nvmAsyncChunk;
+                    nvmAsyncRemaining -= nvmAsyncChunk;
+                    if (nvmAsyncRemaining) nvmAsyncState = NVM_ASYNC_WREN;
+                    else { nvmAsyncState = NVM_ASYNC_IDLE; ++nvmAsyncCompleted; }
                     break;
             }
+            return;
+        failed:
+            nvmAsyncState = NVM_ASYNC_IDLE;
+            ++nvmAsyncFailed;
         }
 
-        /* An immediate NVM operation must see the effects of older queued
-         * writes. Preserve the old synchronous durability contract, even
-         * for security frame-counter writes and startup/reset paths. */
         void NVMAsyncFlush(void)
         {
             if (NVMAsyncBusy()) ++nvmAsyncFlushes;
-            while (NVMAsyncBusy())
-                NVMAsyncTask();
+            while (NVMAsyncBusy()) NVMAsyncTask();
         }
         /* PHASE16.4 NVM ASYNC END */
         #endif
 
-        void NVMRead(BYTE *dest, WORD addr, WORD count)
+        BOOL NVMReadChecked(BYTE *dest, WORD addr, WORD count)
         {
-            MSPI_EEPROM_TRANSACTION transaction;
-            WORD chunk;
-            WORD i;
-
-            if (!count) return;
+            WORD chunk, i;
+            if (!count) return !NVMFaultActive();
             #if defined(NVM_ASYNC_ENABLED)
                 NVMAsyncFlush();
             #endif
-            NVMWaitReady();
+            if (NVMFaultActive() || !NVMWaitReady()) return FALSE;
             while (count)
             {
-                /* Bound even large table reads to a page-sized SPI burst. */
                 chunk = (count > NVM_PAGE_SIZE) ? NVM_PAGE_SIZE : count;
                 Delay10us(1);
-                MSPI_EepromBegin(&transaction);
-                NVMAddress(SPI_READ, addr);
-                for (i = 0; i < chunk; ++i)
-                    *dest++ = EESPIGet();
-                MSPI_EepromEnd(&transaction);
+                if (!NVMReadPage(addr, chunk)) return FALSE;
+                /* Never publish a partially transferred page. */
+                for (i = 0; i < chunk; ++i) *dest++ = nvmReadBuffer[i];
                 addr += chunk;
                 count -= chunk;
             }
+            return TRUE;
+        }
+
+        BOOL NVMWriteChecked(const BYTE *source, WORD addr, WORD count)
+        {
+            WORD chunk;
+            if (!count) return !NVMFaultActive();
+            #if defined(NVM_ASYNC_ENABLED)
+                NVMAsyncFlush();
+            #endif
+            if (NVMFaultActive() || !NVMWaitReady()) return FALSE;
+            while (count)
+            {
+                chunk = NVM_PAGE_SIZE - (addr & (NVM_PAGE_SIZE - 1));
+                if (chunk > count) chunk = count;
+                Delay10us(1);
+                if (!NVMWriteEnable()) return FALSE;
+                Delay10us(1);
+                if (!NVMCheckWEL()) return FALSE;
+                Delay10us(1);
+                if (!NVMWritePage(source, addr, chunk) || !NVMWaitReady()) return FALSE;
+                Delay10us(1);
+                if (!NVMVerifyPage(source, addr, chunk)) return FALSE;
+                source += chunk;
+                addr += chunk;
+                count -= chunk;
+            }
+            return TRUE;
+        }
+
+        void NVMRead(BYTE *dest, WORD addr, WORD count)
+        {
+            (void)NVMReadChecked(dest, addr, count);
         }
 
         void NVMWrite(BYTE *source, WORD addr, WORD count)
         {
-            MSPI_EEPROM_TRANSACTION transaction;
-            WORD chunk;
-            WORD i;
-
-            if (!count) return;
-            #if defined(NVM_ASYNC_ENABLED)
-                NVMAsyncFlush();
-            #endif
-            NVMWaitReady();
-            while (count)
-            {
-                /* Never cross a physical page boundary or emit empty WRITE. */
-                chunk = NVM_PAGE_SIZE - (addr & (NVM_PAGE_SIZE - 1));
-                if (chunk > count) chunk = count;
-
-                Delay10us(1);
-                MSPI_EepromBegin(&transaction);
-                EESPIPut(SPI_EN_WRT);
-                MSPI_EepromEnd(&transaction);
-
-                /* Allow CS high time and let pending radio IRQ run. */
-                Delay10us(1);
-                MSPI_EepromBegin(&transaction);
-                NVMAddress(SPI_WRITE, addr);
-                for (i = 0; i < chunk; ++i)
-                    EESPIPut(*source++);
-                MSPI_EepromEnd(&transaction);
-
-                /* CS high starts the internal EEPROM programming cycle.
-                 * Radio ISR owns SPI1 whenever EEPROM is deselected. */
-                NVMWaitReady();
-                addr += chunk;
-                count -= chunk;
-            }
+            (void)NVMWriteChecked(source, addr, count);
         }
         /* PHASE16 EEPROM NVM END */
         #else
@@ -762,6 +807,9 @@ EEPROM_NEXT_PAGE:
                 NVMAsyncFlush();
             #endif
 
+            #if defined(NVM_FAULT_ENABLED)
+                if (NVMFaultActive()) return FALSE;
+            #endif
             nextEEPosition = 0;
             
             result &= NVMalloc(2, &nvmMyPANID);

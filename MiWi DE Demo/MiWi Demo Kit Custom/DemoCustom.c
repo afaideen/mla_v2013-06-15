@@ -17,6 +17,7 @@
 #include "MAC_EEProm.h"
 #include "definitions.h"
 #include "NVM.h"
+#include "WirelessProtocols/NVMFault.h"
 #if defined(__PIC32MX__)
 #include <peripheral/reset.h>
 #endif
@@ -330,7 +331,11 @@ void main(void)
 	BoardInit();
 	LCDInit();
 	InitSymbolTimer();
+    #if defined(NVM_FAULT_ENABLED)
+    if (!NVMInit()) { LCDDisplay((char *)"NVM layout fail", 0, 0); return; }
+    #else
     NVMInit();
+    #endif
 #if defined(__PIC32MX__)
     RTCC_Init();
 #endif
@@ -340,6 +345,9 @@ void main(void)
 	LED2 = 0;
     
     Read_MAC_Address();
+#if defined(NVM_FAULT_ENABLED)
+    if (NVMFaultActive()) { LCDDisplay((char *)"EEPROM EUI fail", 0, 0); return; }
+#endif
 
     useStoredNetwork = FALSE;
 //    MiApp_ProtocolInit(useStoredNetwork);
@@ -378,6 +386,9 @@ void main(void)
         LCDErase();
         LCDDisplay((char *)"Resetting EEPROM...", 0, 250);
         FactoryResetEEPROM();
+#if defined(NVM_FAULT_ENABLED)
+        if (NVMFaultActive()) { LCDDisplay((char *)"EEPROM reset fail", 0, 0); return; }
+#endif
 
         // Wait for SW1 to be released (debounce)
         while (SW1_PORT == 0u);
@@ -432,7 +443,16 @@ void main(void)
                 }
                 APP_TempReset();
                 APP_PacketResetStats();
-                MiApp_ProtocolInit(useStoredNetwork);    
+                #if defined(NVM_FAULT_ENABLED)
+                if (!MiApp_ProtocolInit(useStoredNetwork))
+                {
+                    LCDDisplay((char *)"NVM/init failed", 0, 0);
+                    state = APP_STATE_EXIT;
+                    break;
+                }
+                #else
+                MiApp_ProtocolInit(useStoredNetwork);
+                #endif
 				if(useStoredNetwork) {
 					LCDDisplay((char *)"Network Restored!", 0, 0);
 //                    if(security == 1) {
@@ -463,7 +483,17 @@ void main(void)
 					state = APP_STATE_WAIT_FOR_CONNECTION;
 				}
 				else
-					state = APP_STATE_CHANNEL_SELECT;
+                {
+                    #if defined(NVM_FAULT_ENABLED)
+                    if (NVMFaultActive())
+                    {
+                        LCDDisplay((char *)"NVM fault", 0, 0);
+                        state = APP_STATE_EXIT;
+                    }
+                    else
+                    #endif
+                        state = APP_STATE_CHANNEL_SELECT;
+                }
 				break;
 
 			case APP_STATE_WAIT_FOR_CONNECTION:
@@ -706,7 +736,11 @@ create_or_join:
 	        LCDDisplay((char *)"  Scanning for    Networks....", 0, 250);
 	        LCDDisplay((char *)"Please Select   Network to Join ", 0, 250);
 
-	        MiApp_ProtocolInit(FALSE);
+	        #if defined(NVM_FAULT_ENABLED)
+                if (!MiApp_ProtocolInit(FALSE)) return FALSE;
+            #else
+                MiApp_ProtocolInit(FALSE);
+            #endif
 
 	        // Calculate channel bitmap for current myChannel (matches Demo.c)
 	        scanChannelBitmap = 0;
@@ -907,7 +941,11 @@ void FactoryResetEEPROM(void)
     memset(blank, 0xFF, sizeof(blank));
     while (bytesLeft > 0) {
         WORD chunk = (bytesLeft > FACTORY_RESET_BLOCK) ? FACTORY_RESET_BLOCK : bytesLeft;
+        #if defined(NVM_FAULT_ENABLED)
+        if (!NVMWriteChecked(blank, addr, chunk)) return;
+        #else
         NVMWrite(blank, addr, chunk);
+        #endif
         addr += chunk;
         bytesLeft -= chunk;
     }

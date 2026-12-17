@@ -5,9 +5,12 @@
 #define MIWI_CUSTOM_MRF24J40_IRQ_H
 #include "GenericTypeDefs.h"
 
+BOOL MRF24J40_SpiFaultActive(void);
+void MRF24J40_NotifySharedSpiFault(void);
 void MRF24J40_RestoreInterrupt(BYTE saved);
 extern volatile DWORD radioIrqRestoreKicks;
 extern volatile DWORD radioIrqTailKicks;
 extern volatile DWORD radioIrqDeferred;
 extern volatile DWORD radioIrqEmptySnapshots;
+extern volatile DWORD radioIrqStuckFaults;
 #endif

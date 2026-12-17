@@ -26,6 +26,8 @@ stubs = r'''
 #include "MSPI_EEPROM.h"
 #include "MSPI_EEPROM.h"
 #include "NVMAsync.h"
+#include "NVMFault.h"
+#define CLOCK_FREQ 64000000UL
 #include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
 #if defined(NVM_ASYNC_ENABLED)
 #define MY_ADDRESS_LENGTH 8
@@ -46,9 +48,7 @@ static BOOL radioSpiFault=FALSE;
 #define _CP0_GET_COUNT() (ticks)
 static volatile DWORD mspiEepromTransactions, mspiEepromMaskMaxTicks, mspiEepromPendingIrqs;
 static unsigned expected_ie=1, busy=0, wel=0, op=0, pos=0, addr=0;
-#if defined(NVM_ASYNC_ENABLED)
-static unsigned forced_busy=0;
-#endif
+static unsigned forced_busy=0, reject_wel=0, corrupt_read=0, fail_after=0;
 static unsigned writes=0, reads=0, data_len=0, max_data=0, delay_calls=0;
 static DWORD previous_transaction=0;
 static BYTE memory[256];
@@ -71,7 +71,7 @@ static void SPIPut(BYTE value)
     if (pos++==0)
     {
         op=value;
-        if (op==SPI_EN_WRT) { assert(!busy); wel=1; }
+        if (op==SPI_EN_WRT) { assert(!busy); wel=!reject_wel; }
         if (op==SPI_WRITE) { assert(wel && !busy); ++writes; }
         if (op==SPI_READ) { assert(!busy); ++reads; }
         return;
@@ -89,19 +89,24 @@ static BYTE SPIGet(void)
     start_command();
     if (op==SPI_RD_STATUS)
     {
-        #if defined(NVM_ASYNC_ENABLED)
         if (forced_busy) return 1;
-        #endif
         if (busy) { --busy; return 1; }
-        return 0;
+        return wel ? 2 : 0;
     }
     assert(op==SPI_READ && pos==2 && data_len<NVM_PAGE_SIZE);
     ++data_len;
     if(data_len>max_data) max_data=data_len;
-    return memory[addr++];
+    return memory[addr++] ^ (corrupt_read ? 1 : 0);
 }
-#define EESPIPut(x) SPIPut(x)
-#define EESPIGet() SPIGet()
+BOOL MSPI_EepromTransfer(MSPI_EEPROM_TRANSACTION *t, BYTE tx, BYTE *rx)
+{
+    if (t->failed) return FALSE;
+    if (fail_after && --fail_after==0) { t->failed=TRUE; return FALSE; }
+    if (rx) *rx=SPIGet(); else SPIPut(tx);
+    return TRUE;
+}
+BOOL MRF24J40_SpiFaultActive(void) { return radioSpiFault; }
+void MRF24J40_NotifySharedSpiFault(void) { radioSpiFault=TRUE; RFIE=0; }
 static void Delay10us(unsigned n)
 {
     assert(n==1);
@@ -148,7 +153,7 @@ int main(void)
     NVMWrite(source, 15, 32);
     assert(writes==4 && !busy);
     NVMRead(dest, 15, 32);
-    assert(reads==2 && !memcmp(source,dest,32));
+    assert(reads==6 && !memcmp(source,dest,32));
     assert(max_data==16 && delay_calls>0);
     /* No bus activity for zero length. */
     before=mspiEepromTransactions;
@@ -303,6 +308,38 @@ int main(void)
         radioSpiFault=FALSE;
         puts("PASS: shared IRQ restore, held-low retry, bounded tail, empty snapshot, preserved edge and fault latch");
     }
+    /* Fault injection: synchronous timeout, rejected WREN, corrupt readback,
+     * transport abort and sticky rejection. Reset only in this test. */
+    RFIE=1; RF_INT_PIN=1; expected_ie=1;
+    forced_busy=1; ticks=0xFFFF0000u;
+    assert(!NVMReadChecked(dest, 0, 1));
+    assert(nvmFaultCode==NVM_FAULT_WIP && RFIE && MAC_nCS);
+    before=mspiEepromTransactions;
+    assert(!NVMWriteChecked(source, 0, 1));
+    assert(before==mspiEepromTransactions);
+    nvmFaultCode=0; forced_busy=0;
+    reject_wel=1;
+    assert(!NVMWriteChecked(source, 0, 1) && nvmFaultCode==NVM_FAULT_WEL);
+    nvmFaultCode=0; reject_wel=0;
+    corrupt_read=1;
+    assert(!NVMWriteChecked(source, 0, 1) && nvmFaultCode==NVM_FAULT_VERIFY);
+    nvmFaultCode=0; corrupt_read=0;
+    #if defined(NVM_ASYNC_ENABLED)
+    {
+        DWORD completed=nvmAsyncCompleted;
+        forced_busy=1;
+        assert(NVMAsyncSchedule(source, 0, 1));
+        NVMAsyncFlush();
+        assert(!NVMAsyncBusy() && nvmAsyncFailed==1 && nvmAsyncCompleted==completed);
+        assert(nvmFaultCode==NVM_FAULT_WIP && !NVMAsyncSchedule(source, 0, 1));
+        nvmFaultCode=0; forced_busy=0;
+    }
+    #endif
+    dest[0]=0xAB;
+    fail_after=5;
+    assert(!NVMReadChecked(dest, 0, 1));
+    assert(nvmFaultCode==NVM_FAULT_SPI && dest[0]==0xAB && MAC_nCS && !RFIE && radioSpiFault);
+    puts("PASS: WIP deadline/wrap, WEL, readback mismatch, sticky fault and shared SPI recovery request");
     puts("PASS: legacy SPI header collision, INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
     return 0;
 }

@@ -60,6 +60,7 @@
     #include "TCPIP Stack/Delay.h" //#include "TimeDelay.h"
     #include "WirelessProtocols/NVM.h"
     #include "WirelessProtocols/NVMAsync.h"
+    #include "WirelessProtocols/NVMFault.h"
     #include "Transceivers/MCHP_MAC.h"
     #include "Transceivers/Transceivers.h"
     #include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
@@ -4690,8 +4691,15 @@ EndOfSearchLoop:
         
         #endif
         
+        #if defined(NVM_FAULT_ENABLED)
+            if (NVMFaultActive()) return FALSE;
+        #endif
         #if defined(ENABLE_NETWORK_FREEZER)
-            NVMInit();
+            #if defined(NVM_FAULT_ENABLED)
+                if (!NVMInit()) return FALSE;
+            #else
+                NVMInit();
+            #endif
         #endif
 
         myShortAddress.Val = 0xFFFF;
@@ -4825,6 +4833,9 @@ EndOfSearchLoop:
         #endif
         
 
+        #if defined(NVM_FAULT_ENABLED)
+            if (NVMFaultActive()) return FALSE;
+        #endif
         MIP.actionFlags.Val = 0;
         MIP.actionFlags.bits.PAddrLength = MY_ADDRESS_LENGTH;
         MIP.actionFlags.bits.CCAEnable = 1;
@@ -4837,7 +4848,9 @@ EndOfSearchLoop:
 
         MiMAC_SetAltAddress(myShortAddress.v, myPANID.v);
         MiApp_SetChannel(currentChannel);
-        
+        #if defined(NVM_FAULT_ENABLED)
+            if (NVMFaultActive()) return FALSE;
+        #endif
         #if !defined(ENABLE_SLEEP)
             MiWiPROCapacityInfo.bits.Sleep = 1;
         #endif

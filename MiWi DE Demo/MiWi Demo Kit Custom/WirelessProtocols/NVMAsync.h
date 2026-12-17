@@ -17,6 +17,7 @@ void NVMAsyncTask(void);
 void NVMAsyncFlush(void);
 extern volatile DWORD nvmAsyncAccepted;
 extern volatile DWORD nvmAsyncCompleted;
+extern volatile DWORD nvmAsyncFailed;
 extern volatile DWORD nvmAsyncRejected;
 extern volatile DWORD nvmAsyncBusyPolls;
 extern volatile DWORD nvmAsyncPages;

@@ -72,6 +72,7 @@ void HandleSecurity(void);
     #include "WirelessProtocols/Console.h"
     #include "WirelessProtocols/SymbolTime.h"
     #include "WirelessProtocols/NVM.h"
+    #include "WirelessProtocols/NVMFault.h"
 #if defined(__PIC32MX__)
     #include <cp0defs.h>
 #endif
@@ -98,6 +99,9 @@ void HandleSecurity(void);
      * one status snapshot per ISR, then re-pend only a bounded chain.
      * An empty/unhandled snapshot or exhausted chain defers to foreground. */
     #define RADIO_IRQ_TAIL_BUDGET 3u
+    #define RADIO_IRQ_EMPTY_LIMIT 8u
+    static volatile BYTE radioIrqEmptyRun;
+    volatile DWORD radioIrqStuckFaults;
     static volatile BOOL radioIrqInHandler = FALSE;
     static volatile BYTE radioIrqTailChain;
     volatile DWORD radioIrqRestoreKicks;
@@ -146,14 +150,24 @@ void HandleSecurity(void);
         if (RF_INT_PIN != 0)
         {
             radioIrqTailChain = 0;
+            radioIrqEmptyRun = 0;
             return;
         }
+        if (handled) radioIrqEmptyRun = 0;
         /* A hardware edge is already pending; don't clear it. */
         if (RFIF) return;
         if (!handled)
         {
             ++radioIrqEmptySnapshots;
             ++radioIrqDeferred;
+            /* Escalate repeated empty status snapshots on a continuously
+             * asserted IRQ; genuine TX/RX/SEC progress resets the run. */
+            if (++radioIrqEmptyRun >= RADIO_IRQ_EMPTY_LIMIT)
+            {
+                ++radioIrqStuckFaults;
+                RFIE = 0;
+                radioSpiFault = TRUE;
+            }
             return;
         }
         if (radioIrqTailChain >= RADIO_IRQ_TAIL_BUDGET)
@@ -173,6 +187,10 @@ void HandleSecurity(void);
         PHY_CS = 1;
         RFIE = 0;
         radioSpiFault = TRUE;
+    }
+    void MRF24J40_NotifySharedSpiFault(void)
+    {
+        RadioSpiLatchFault();
     }
     static __inline__ __attribute__((always_inline)) BOOL RadioSpiExchange(BYTE tx, BYTE *rx)
     {
@@ -1141,6 +1159,9 @@ void HandleSecurity(void);
         MIWI_TICK t1, t2;
 
         if (RADIO_SPI_FAILED()) return FALSE;
+        #if defined(NVM_FAULT_ENABLED) && defined(ENABLE_SECURITY) && defined(ENABLE_NETWORK_FREEZER)
+            if (transParam.flags.bits.secEn && NVMFaultActive()) return FALSE;
+        #endif
         if( transParam.flags.bits.broadcast )
         {
             transParam.altDestAddr = TRUE;
@@ -1372,6 +1393,9 @@ void HandleSecurity(void);
                     if( (OutgoingFrameCounter.v[0] == 0) && ((OutgoingFrameCounter.v[1] & 0x03) == 0) )
                     {
                         nvmPutOutFrameCounter(OutgoingFrameCounter.v);
+                        #if defined(NVM_FAULT_ENABLED)
+                            if (NVMFaultActive()) return FALSE;
+                        #endif
                     }    
                 #endif
 
@@ -1602,6 +1626,7 @@ void HandleSecurity(void);
         ++rxStats.spiRecoveries;
         recoveryAttempts = 0;
         radioIrqTailChain = 0;
+        radioIrqEmptyRun = 0;
         RADIO_RESTORE_RFIE(1);
 #endif
         return TRUE;
@@ -2112,6 +2137,9 @@ void HandleSecurity(void);
                 if( initValue.actionFlags.bits.NetworkFreezer )
                 {
                     nvmGetOutFrameCounter(OutgoingFrameCounter.v);
+                    #if defined(NVM_FAULT_ENABLED)
+                        if (NVMFaultActive()) { RFIE = 0; return FALSE; }
+                    #endif
                     OutgoingFrameCounter.Val += FRAME_COUNTER_UPDATE_INTERVAL;
                     nvmPutOutFrameCounter(OutgoingFrameCounter.v);
                 }
@@ -2125,6 +2153,9 @@ void HandleSecurity(void);
         	    OutgoingFrameCounter.Val = 1;
         	#endif
         #endif 
+#if defined(NVM_FAULT_ENABLED)
+        if (NVMFaultActive()) { RFIE = 0; return FALSE; }
+#endif
 #if RADIO_SPI_GUARD
         radioConfigured = !radioSpiFault;
 #endif
