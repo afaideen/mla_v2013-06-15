@@ -48,6 +48,7 @@ typedef struct { DWORD Val; } MIWI_TICK;
 #define MRF_TX_OK 2
 #define MRF_TX_FAILED 3
 #define MRF_TX_TIMEOUT 4
+#define MRF_MAC_NO_ACK_LIKELY 3
 static struct { struct { unsigned isValid:1, shortAddressValid:1, isFamily:1; } bits; } valid;
 static struct { struct { struct { unsigned isValid:1, shortAddressValid:1, isFamily:1; } bits; } status; WORD_VAL AltAddress,PANID; BYTE Address[8]; } ConnectionTable[5];
 static struct { struct { unsigned memberOfNetwork:1; } bits; } MiWiPROStateMachine;
@@ -209,6 +210,27 @@ int main(void)
     assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==5 && !info.txStatus);
     MiWiPRO_DirectTxTask();radioResult=MRF_TX_TIMEOUT;MiWiPRO_DirectTxTask();
     assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==6 && !info.retryCount);
+    assert(directStats.startTimeout==1 && directStats.routeInvalidated==2);
+    /* Keep the last valid hop one failure away from eviction. */
+    NeighborRoutingTable[1][0]=4;RouterFailures[1]=2;
+    for(i=0;i<=5;++i){
+        if(i==1 || i==MRF_MAC_NO_ACK_LIKELY) continue;
+        mockFailure=i;
+        assert(MiWiPRO_QueueUnicast(1,0,p,1));MiWiPRO_DirectTxTask();
+        radioResult=MRF_TX_FAILED;MiWiPRO_DirectTxTask();
+        assert(RouterFailures[1]==2 && RoutingTable[0]==2);
+        MiWiPRO_DirectTxTask();radioResult=MRF_TX_TIMEOUT;MiWiPRO_DirectTxTask();
+        assert(!directCount && RouterFailures[1]==2 && RoutingTable[0]==2);
+        assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==i);
+        assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==6);
+    }
+    assert(directStats.routeFailuresIgnored==8 && directStats.routeInvalidated==2);
+    /* A good hop resets link failures even if the end-to-end ACK expires. */
+    assert(MiWiPRO_QueueUnicast(1,0,p,1));MiWiPRO_DirectTxTask();
+    radioResult=MRF_TX_OK;MiWiPRO_DirectTxTask();tick+=21;MiWiPRO_DirectTxTask();
+    assert(!directCount && !RouterFailures[1] && directStats.ackTimeout==1);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==1);
+    puts("PASS: routed local faults and network ACK timeout preserve route");
     MiWiPROAckRequired=0;MiWiPROSeqNum=252;
     for(i=0;i<MIWI_ASYNC_TX_DEPTH+2;i++){
         assert(MiWiPRO_QueueDirect(0,0,p,1));MiWiPRO_DirectTxTask();

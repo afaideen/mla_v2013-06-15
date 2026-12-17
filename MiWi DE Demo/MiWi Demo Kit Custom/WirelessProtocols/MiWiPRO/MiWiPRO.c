@@ -3221,6 +3221,7 @@ START_ASSOCIATION_RESPONSE:
                 info->retryCount = sample.retryCount;
                 info->nextHop = hop;
                 info->macAttempted = TRUE;
+                info->networkResult = sent ? MIWI_NET_HOP_OK : MIWI_NET_MAC_FAILED;
             }
             return sent;
         }
@@ -3240,6 +3241,12 @@ START_ASSOCIATION_RESPONSE:
         {
             BYTE i;
             BYTE parentNode = ShortAddress.v[1];
+#if defined(MIWI_PRO_ASYNC_TX)
+            /* Legacy callers also need the MAC cause for route accounting. */
+            MIWI_SYNC_TX_INFO localInfo;
+            if (!info) info = &localInfo;
+            info->networkResult = MIWI_NET_NO_ROUTE;
+#endif
             
             if( parentNode >= NUM_COORDINATOR )
             {
@@ -3259,6 +3266,9 @@ START_ASSOCIATION_RESPONSE:
                     (PacketRecords[i].MiWiPROSeq == TxBuffer[10]) 
                   )
                 {
+#if defined(MIWI_PRO_ASYNC_TX)
+                    info->networkResult = MIWI_NET_DUPLICATE;
+#endif
                     MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
                     backgroundTaskTick = MiWi_TickGet();
                     return FALSE;
@@ -3283,10 +3293,20 @@ START_ASSOCIATION_RESPONSE:
                 // destination is my child
                 if( ShortAddress.v[0] > 0x80 )
                 {
+#if defined(MIWI_PRO_ASYNC_TX)
+                    info->networkResult = MIWI_NET_INDIRECT_REJECTED;
+#endif
                     #if defined(ENABLE_INDIRECT_MESSAGE)
                         // this is a sleeping device, need indirect message
                         #if defined(IEEE_802_15_4)
+#if defined(MIWI_PRO_ASYNC_TX)
+                            if (!SaveIndirectMessage(FALSE, PANID, ShortAddress.v, TRUE, SecEn))
+                                return FALSE;
+                            info->networkResult = MIWI_NET_INDIRECT_QUEUED;
+                            return TRUE;
+#else
                             return SaveIndirectMessage(FALSE, PANID, ShortAddress.v, TRUE, SecEn);
+#endif
                         #else
                             tempShortAddress.Val = ShortAddress.Val;
                             if( (i = SearchForShortAddress()) == 0xFF )
@@ -3344,6 +3364,9 @@ START_ASSOCIATION_RESPONSE:
             {
                 BYTE i;
 
+#if defined(MIWI_PRO_ASYNC_TX)
+                info->networkResult = MIWI_NET_ROUTE_INVALIDATED;
+#endif
                 RouterFailures[parentNode] = 0;
                 RoutingTable[parentNode/8] &= (0x01 << (parentNode % 8) ) ^ 0xFF;
                 for(i = 0; i < NUM_COORDINATOR/8; i++)
@@ -3398,6 +3421,11 @@ START_ASSOCIATION_RESPONSE:
             if( MiMAC_SendPacket(MTP, TxBuffer, TxData) == FALSE )
 #endif
             {
+#if defined(MIWI_PRO_ASYNC_TX)
+                /* Local faults and channel contention say nothing about this hop. */
+                if (info->macResult != MRF_MAC_NO_ACK_LIKELY)
+                    return FALSE;
+#endif
                 RouterFailures[parentNode]++;
                 return FALSE;
             }
@@ -6054,7 +6082,7 @@ DWORD MiWiPRO_AsyncMacDrops(void)
 
 /* Both MAC owners call this before releasing the driver's async latch.
  * A slow reader loses the oldest diagnostic without blocking radio traffic. */
-static void RecordAsyncMac(BYTE result, BYTE path, BYTE index, BYTE sequence,
+static BYTE RecordAsyncMac(BYTE result, BYTE path, BYTE index, BYTE sequence,
                            WORD destination, WORD nextHop)
 {
     MRF24J40_TX_SNAPSHOT sample;
@@ -6076,9 +6104,10 @@ static void RecordAsyncMac(BYTE result, BYTE path, BYTE index, BYTE sequence,
     info->destination = destination;
     info->nextHop = nextHop;
     ++macCount;
+    return info->macResult;
 }
 
-/* Match legacy routing failure policy without synchronous EEPROM writes. */
+/* Only a likely missing hop ACK contributes to route eviction. */
 static void AsyncRouteFailure(BYTE hop)
 {
     BYTE i;
@@ -6088,6 +6117,7 @@ static void AsyncRouteFailure(BYTE hop)
         ++RouterFailures[hop];
     if (RouterFailures[hop] >= MAX_ROUTING_FAILURE)
     {
+        ++directStats.routeInvalidated;
         RouterFailures[hop] = 0;
         RoutingTable[hop/8] &= (BYTE)~(1u << (hop % 8));
         for (i = 0; i < NUM_COORDINATOR/8; ++i)
@@ -6278,7 +6308,7 @@ static void DirectTxAdvance(void)
 void MiWiPRO_DirectTxTask(void)
 {
     DIRECT_TX_ENTRY *entry;
-    BYTE i, result;
+    BYTE i, result, macResult;
     WORD_VAL nextHop;
 
 #if defined(ENABLE_INDIRECT_MESSAGE)
@@ -6299,7 +6329,7 @@ void MiWiPRO_DirectTxTask(void)
             nextHop.v[0] = 0;
             nextHop.v[1] = entry->routeHop;
         }
-        RecordAsyncMac(result, entry->routeHop < NUM_COORDINATOR ?
+        macResult = RecordAsyncMac(result, entry->routeHop < NUM_COORDINATOR ?
                        MIWI_MAC_ROUTED : MIWI_MAC_DIRECT, entry->connectionIndex,
                        directSequence, entry->address.Val, nextHop.Val);
         MRF24J40_ReleaseTx();
@@ -6315,8 +6345,13 @@ void MiWiPRO_DirectTxTask(void)
         }
         if (result != MRF_TX_OK)
         {
-            if (result == MRF_TX_FAILED)
-                AsyncRouteFailure(entry->routeHop);
+            if (entry->routeHop < NUM_COORDINATOR)
+            {
+                if (result == MRF_TX_FAILED && macResult == MRF_MAC_NO_ACK_LIKELY)
+                    AsyncRouteFailure(entry->routeHop);
+                else
+                    ++directStats.routeFailuresIgnored;
+            }
             /* Hardware already retries. Permit one additional attempt on
              * explicit MAC failure, but never retry uncertain ACK timeouts. */
             if (result == MRF_TX_FAILED && entry->retries < MIWI_ASYNC_TX_MAC_RETRIES)
@@ -6444,6 +6479,7 @@ void MiWiPRO_DirectTxTask(void)
     }
     else if (MiWi_TickGetDiff(MiWi_TickGet(), directStartTick) > MIWI_PRO_ACK_TIMEOUT)
     {
+        ++directStats.startTimeout;
         ++directStats.macTimeout;
         DirectTxAdvance();
     }
@@ -6474,6 +6510,7 @@ BOOL MiApp_UnicastConnectionEx(BYTE ConnectionIndex, BOOL SecEn, MIWI_SYNC_TX_IN
     {
         memset(info, 0, sizeof(*info));
         info->macResult = MRF_MAC_NO_SAMPLE;
+        info->networkResult = MIWI_NET_INVALID_PEER;
     }
     if (ConnectionIndex >= CONNECTION_SIZE) return FALSE;
 #endif
@@ -6534,6 +6571,9 @@ BOOL MiApp_UnicastConnectionEx(BYTE ConnectionIndex, BOOL SecEn, MIWI_SYNC_TX_IN
                 MiWiPROTasks();
                 if( MiWiPROStateMachine.bits.MiWiPROAckInProgress == 0 )
                 {   
+#if defined(MIWI_PRO_ASYNC_TX)
+                    if (info) info->networkResult = MIWI_NET_ACKED;
+#endif
                     Nop();
                     return TRUE;
                 }    
@@ -6541,6 +6581,9 @@ BOOL MiApp_UnicastConnectionEx(BYTE ConnectionIndex, BOOL SecEn, MIWI_SYNC_TX_IN
                 if( MiWi_TickGetDiff(t2, t1) > MIWI_PRO_ACK_TIMEOUT )
                 {
                     MiWiPROStateMachine.bits.MiWiPROAckInProgress = 0;
+#if defined(MIWI_PRO_ASYNC_TX)
+                    if (info) info->networkResult = MIWI_NET_ACK_TIMEOUT;
+#endif
                     return FALSE;
                 }    
             }    

@@ -65,6 +65,22 @@
 void MiWiPROTasks(void);	
 #if defined(__PIC32MX__) && defined(MRF24J40) && defined(NWK_ROLE_COORDINATOR)
 #define MIWI_PRO_ASYNC_TX
+/* Network outcome is separate from the radio sample. HOP_OK alone
+ * does not confirm end-to-end delivery. */
+typedef enum
+{
+    MIWI_NET_INVALID_PEER = 0,
+    MIWI_NET_NO_ROUTE,
+    MIWI_NET_ROUTE_INVALIDATED,
+    MIWI_NET_DUPLICATE,
+    MIWI_NET_INDIRECT_REJECTED,
+    MIWI_NET_INDIRECT_QUEUED,
+    MIWI_NET_MAC_FAILED,
+    MIWI_NET_HOP_OK,
+    MIWI_NET_ACK_TIMEOUT,
+    MIWI_NET_ACKED
+} MIWI_NETWORK_RESULT;
+
 /* Synchronous unicast only. The BOOL retains the legacy delivery semantics.
  * macAttempted means the driver was called. A queued indirect message or
  * routing rejection has no MAC sample. macResult holds an MRF_MAC_RESULT.
@@ -74,6 +90,7 @@ typedef struct
     WORD destination, nextHop;
     BYTE macResult, txStatus, retryCount;
     BOOL macAttempted;
+    MIWI_NETWORK_RESULT networkResult;
 } MIWI_SYNC_TX_INFO;
 BOOL MiApp_UnicastConnectionEx(BYTE index, BOOL secure, MIWI_SYNC_TX_INFO *info);
 
@@ -86,6 +103,8 @@ typedef struct
     DWORD indirectStored, indirectFull, indirectExpired, indirectDeferred;
     DWORD indirectMacOK, indirectMacFailed;
     BYTE queued, peak, state;
+    /* startTimeout is a subset of macTimeout. Count route events per attempt. */
+    DWORD startTimeout, routeInvalidated, routeFailuresIgnored;
 } MIWI_ASYNC_TX_STATS;
 /* Foreground only. One record per completed radio attempt, including
  * retries. This is MAC evidence, independent of subsequent network ACKs.
