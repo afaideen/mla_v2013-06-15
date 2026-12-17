@@ -53,6 +53,7 @@
 #include "GenericTypeDefs.h"
 #include "WirelessProtocols/Console.h"
 #include "WirelessProtocols/MSPI.h"
+#include "MSPI_EEPROM.h"
 
 #if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
 #include <cp0defs.h>

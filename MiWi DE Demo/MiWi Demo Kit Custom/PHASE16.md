@@ -11,6 +11,9 @@ PIC32MX / Wireless Eval Board / hardware SPI / MRF24J40 / EEPROM_SHARE_SPI only.
 - No fixed millisecond delays in normal NVM transactions. RFIE stays enabled between EEPROM commands when enabled on entry; intentionally disabled RFIE stays disabled.
 - Debugger counters in MSPI.c: mspiEepromTransactions, mspiEepromMaskMaxTicks (CP0 ticks; divide by 32 at SYSCLK 64 MHz for nominal us), mspiEepromPendingIrqs (held-low observations, not unique frames). Mask measurement excludes a few instructions at entry/exit and is not a WCET guarantee.
 
+## C32 build compatibility
+The shared EEPROM transaction declarations live in `WirelessProtocols/MSPI_EEPROM.h`, with a unique independent include guard. Both NVM.c and MSPI.c include it directly. The host test includes the actual production header with `_SPI_H_` already defined and includes the header twice; this models the observed missing-type build issue without changing the legacy SPI header or the EEPROM transaction logic. The C32 target build must still be checked.
+
 ## Limits and next stages
 The legacy synchronous NVM API, SPIPut/SPIGet hardware polling, and WIP polling are still unbounded on faults. Full cooperative EEPROM task, timeout/error propagation (including frame-counter persistence), MAC_EEProm.c and BSP SPIEEPROM.c paths, and full shared-bus audit are deferred. The guard is not a lock usable across ISR or other SPI users. Radio IRQs can run during WIP but foreground protocol/application queue draining waits until NVM returns; this can still cause queue pressure. No changes to EEPROM allocation, factory EUI addresses or persistence policy. No target compile or on-board results are claimed.
 

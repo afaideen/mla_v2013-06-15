@@ -10,7 +10,6 @@ def extract(path, first, last):
     source = (root / path).read_text(encoding="utf-8")
     return source[source.index(first):source.index(last)]
 
-header = extract("WirelessProtocols/MSPI.h", "typedef struct", "extern volatile DWORD mspiEepromTransactions")
 guard = extract("WirelessProtocols/MSPI.c", "/* PHASE16 EEPROM GUARD BEGIN */", "/* PHASE16 EEPROM GUARD END */")
 nvm = extract("WirelessProtocols/NVM.c", "/* PHASE16 EEPROM NVM BEGIN */", "/* PHASE16 EEPROM NVM END */")
 stubs = r'''
@@ -18,9 +17,11 @@ stubs = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef uint8_t BYTE;
-typedef uint16_t WORD;
-typedef uint32_t DWORD;
+/* Model an earlier C32 peripheral/legacy SPI header owning _SPI_H_. */
+#define _SPI_H_
+#include "MSPI.h"
+#include "MSPI_EEPROM.h"
+#include "MSPI_EEPROM.h"
 #define MCHP_EEPROM 2
 #define MCHP_4KBIT 3
 #define NVM_PAGE_SIZE 16
@@ -142,7 +143,7 @@ int main(void)
     assert(!RFIE && RFIF && MAC_nCS);
     assert(dest[0]==source[0]);
     assert(mspiEepromMaskMaxTicks<=18);
-    puts("PASS: INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
+    puts("PASS: legacy SPI header collision, INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
     return 0;
 }
 '''
@@ -151,7 +152,13 @@ int main(void)
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "phase16.c"
     binary = Path(tmp) / ("test.exe" if os.name == "nt" else "test")
-    path.write_text(stubs + header + guard + nvm + test, encoding="utf-8")
+    # Stub only the platform type dependency, not the production API header.
+    (Path(tmp) / "GenericTypeDefs.h").write_text(
+        "#ifndef MOCK_GENERIC_TYPES_H\n#define MOCK_GENERIC_TYPES_H\n"
+        "#include <stdint.h>\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\n"
+        "typedef uint32_t DWORD;\n#endif\n", encoding="utf-8")
+    path.write_text(stubs + guard + nvm + test, encoding="utf-8")
     subprocess.run([os.environ.get("CC", "cc"), "-std=c89", "-pedantic-errors",
-                    "-Wall", "-Wextra", "-Werror", str(path), "-o", str(binary)], check=True)
+                    "-Wall", "-Wextra", "-Werror", "-I", str(root / "WirelessProtocols"),
+                    "-I", tmp, str(path), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

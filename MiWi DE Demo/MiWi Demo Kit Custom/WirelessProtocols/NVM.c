@@ -49,6 +49,7 @@
 
     #include "WirelessProtocols/NVM.h"
     #include "WirelessProtocols/MSPI.h"
+    #include "MSPI_EEPROM.h"
     #include "WirelessProtocols/Console.h"
     #include "ConfigApp.h"
     #include "TCPIP Stack/Delay.h" //#include "TimeDelay.h"

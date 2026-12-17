@@ -63,22 +63,6 @@ BYTE SPIGet(void);
 void SPIPut2(BYTE v);
 BYTE SPIGet2(void);
 
-/* PIC32MX eval board: one foreground owner of the shared radio/EEPROM SPI1.
- * Call with both CS lines high; do not nest or call from an ISR. */
-#if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
-typedef struct
-{
-    BYTE savedRFIE;
-    DWORD startTick;
-} MSPI_EEPROM_TRANSACTION;
-
-extern volatile DWORD mspiEepromTransactions;
-extern volatile DWORD mspiEepromMaskMaxTicks;
-extern volatile DWORD mspiEepromPendingIrqs;
-void MSPI_EepromBegin(MSPI_EEPROM_TRANSACTION *transaction);
-void MSPI_EepromEnd(const MSPI_EEPROM_TRANSACTION *transaction);
-#endif
-
 /************************ MACROS ***********************************/
 #define SPIInit()   SSPIF = 1
 
