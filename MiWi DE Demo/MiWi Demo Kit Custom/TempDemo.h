@@ -68,7 +68,26 @@ BOOL sendPONGTo(BYTE *sourceAddress);
 BOOL sendReplyConfigTo(BYTE *sourceAddress);
 BOOL sendPONGPKT(void);
 BOOL sendReplyConfigPKT(void);
-void CheckPKT(BYTE i);
+/* One foreground receive owner for the active application and demo paths. */
+typedef enum
+{
+    APP_PACKET_NORMAL,
+    APP_PACKET_TEMP_DEMO,
+    APP_PACKET_RANGE_DEMO,
+    APP_PACKET_EXIT_WAIT,
+    APP_PACKET_RANGE_EXIT_WAIT,
+    APP_PACKET_QUIET
+} APP_PACKET_MODE;
+typedef enum
+{
+    APP_PACKET_EVENT_NONE,
+    APP_PACKET_EVENT_EXIT,
+    APP_PACKET_EVENT_ACK,
+    APP_PACKET_EVENT_RANGE
+} APP_PACKET_EVENT;
+APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BYTE *rangeRssi);
+void APP_PacketResetStats(void);
+void APP_PacketGetStats(DWORD *handled, DWORD *rejected, DWORD *ignored, DWORD *replyFailed);
 
 #define TEMP_PKT_LENGTH 11u
 typedef struct

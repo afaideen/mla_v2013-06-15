@@ -46,6 +46,9 @@
 #include "GenericTypeDefs.h"
 #include "definitions.h"
 #include "NVM.h"
+#if defined(__PIC32MX__) && defined(MRF24J40)
+#include "Transceivers/MRF24J40/MRF24J40.h"
+#endif
 
 //#define TEMP_SECOND_INTERVAL        5
 #define DISPLAY_CYCLE_INTERVAL      1
@@ -210,6 +213,213 @@ BOOL APP_TempHandleMessage(const RECEIVED_MESSAGE *message)
 }
 
 BOOL Run_Demo;
+
+/* BEGIN APP_PACKET_DISPATCH */
+static DWORD packetHandled, packetRejected, packetIgnored, packetReplyFailed;
+static BOOL ProcessConfigPayloadFrom(const BYTE *payload, BYTE peerIndex);
+
+void APP_PacketResetStats(void)
+{
+    packetHandled = 0;
+    packetRejected = 0;
+    packetIgnored = 0;
+    packetReplyFailed = 0;
+}
+
+void APP_PacketGetStats(DWORD *handled, DWORD *rejected, DWORD *ignored, DWORD *replyFailed)
+{
+    *handled = packetHandled;
+    *rejected = packetRejected;
+    *ignored = packetIgnored;
+    *replyFailed = packetReplyFailed;
+}
+
+static BYTE PacketFindPeer(const RECEIVED_MESSAGE *message)
+{
+    BYTE i;
+    if (!message->flags.bits.srcPrsnt || !message->flags.bits.altSrcAddr ||
+        message->SourceAddress == NULL || message->SourcePANID.Val != myPANID.Val)
+        return 0xFF;
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        if (ConnectionTable[i].status.bits.isValid &&
+            ConnectionTable[i].status.bits.shortAddressValid &&
+            ConnectionTable[i].PANID.Val == message->SourcePANID.Val &&
+            ConnectionTable[i].AltAddress.Val != myShortAddress.Val &&
+            ConnectionTable[i].AltAddress.Val != 0xFFFFu &&
+            ConnectionTable[i].AltAddress.v[0] == message->SourceAddress[0] &&
+            ConnectionTable[i].AltAddress.v[1] == message->SourceAddress[1])
+            return i;
+    return 0xFF;
+}
+
+static void PacketNotify(APP_PACKET_MODE mode, char *text)
+{
+    if (mode == APP_PACKET_NORMAL || mode == APP_PACKET_TEMP_DEMO)
+        LCDDisplay(text, 0, 0);
+}
+
+static APP_PACKET_EVENT PacketDispatch(const RECEIVED_MESSAGE *message,
+                                       APP_PACKET_MODE mode, BYTE peerIndex,
+                                       BYTE *rangeRssi)
+{
+    BYTE peer, cmd, rssi;
+    DWORD timestamp;
+    BOOL success;
+    const BYTE *payload;
+    payload = message->Payload;
+    cmd = payload[0];
+
+    /* Phase 13 owns temperature acceptance/rejection statistics. */
+    if (APP_TempHandleMessage(message))
+    {
+        ++packetHandled;
+        return APP_PACKET_EVENT_NONE;
+    }
+
+    /* Classify unsupported messages explicitly; do not invent new behavior. */
+    if (cmd != CONFIG_PKT && cmd != REQCONFIG_PKT && cmd != PING_PKT &&
+        cmd != RTCCTIME_PKT && cmd != RANGE_PKT && cmd != EXIT_PKT &&
+        cmd != ACK_PKT)
+    {
+        ++packetIgnored;
+        return APP_PACKET_EVENT_NONE;
+    }
+
+    peer = PacketFindPeer(message);
+    if (peer == 0xFF ||
+        (cmd == CONFIG_PKT && (message->PayloadSize < 8 ||
+         (((WORD)payload[2] << 8) | payload[1]) != myShortAddress.Val)) ||
+        (cmd == RTCCTIME_PKT && message->PayloadSize < 5))
+    {
+        ++packetRejected;
+        return APP_PACKET_EVENT_NONE;
+    }
+
+    switch (cmd)
+    {
+        case CONFIG_PKT:
+            if (!ProcessConfigPayloadFrom(payload, peer))
+                ++packetReplyFailed;
+            PacketNotify(mode, (char *)"Set config");
+            break;
+        case REQCONFIG_PKT:
+            if (!sendReplyConfigTo(message->SourceAddress))
+                ++packetReplyFailed;
+            PacketNotify(mode, (char *)"Read config");
+            break;
+        case PING_PKT:
+            if (!sendPONGTo(message->SourceAddress))
+                ++packetReplyFailed;
+            PacketNotify(mode, (char *)"Ping? Pong!");
+            break;
+        case RTCCTIME_PKT:
+            timestamp = ((DWORD)payload[1] << 24) | ((DWORD)payload[2] << 16) |
+                        ((DWORD)payload[3] << 8) | payload[4];
+            RTCC_SetFromMiWiTimestamp(timestamp);
+            PacketNotify(mode, (char *)"RTCC updated!");
+            break;
+        case RANGE_PKT:
+            if (mode != APP_PACKET_TEMP_DEMO && mode != APP_PACKET_RANGE_DEMO)
+            {
+                ++packetIgnored;
+                return APP_PACKET_EVENT_NONE;
+            }
+            rssi = message->PacketRSSI;
+#if defined(MRF89XA)
+            rssi <<= 1;
+#endif
+            if (rangeRssi != NULL)
+                *rangeRssi = rssi;
+            if (mode == APP_PACKET_TEMP_DEMO)
+            {
+                NodeTemp[0].Rssi = rssi;
+                LCDErase();
+                sprintf((char *)LCDText, "%s",
+                        rssi > 120 ? "Strength: High" :
+                        rssi > 60 ? "Strength: Medium" : "Strength: Low");
+                sprintf((char *)&LCDText[16], "Rcv RSSI: %3u", (unsigned int)rssi);
+                LCDUpdate();
+            }
+            ++packetHandled;
+            return APP_PACKET_EVENT_RANGE;
+        case EXIT_PKT:
+            if (mode != APP_PACKET_TEMP_DEMO && mode != APP_PACKET_RANGE_DEMO &&
+                mode != APP_PACKET_EXIT_WAIT && mode != APP_PACKET_RANGE_EXIT_WAIT)
+            {
+                ++packetIgnored;
+                return APP_PACKET_EVENT_NONE;
+            }
+            /* Respond to the actual source, never a hard-coded connection. */
+            MiApp_FlushTx();
+            MiApp_WriteData(ACK_PKT);
+            success = MiApp_UnicastConnection(peer, (mode == APP_PACKET_RANGE_DEMO || mode == APP_PACKET_RANGE_EXIT_WAIT) ? FALSE : security);
+            if (!success)
+                ++packetReplyFailed;
+            else if (mode == APP_PACKET_TEMP_DEMO)
+                LED1 ^= 1;
+            ++packetHandled;
+            return APP_PACKET_EVENT_EXIT;
+        case ACK_PKT:
+            /* An unrelated packet cannot terminate a local exit wait. */
+            if ((mode != APP_PACKET_EXIT_WAIT && mode != APP_PACKET_RANGE_EXIT_WAIT) || peer != peerIndex)
+            {
+                ++packetIgnored;
+                return APP_PACKET_EVENT_NONE;
+            }
+            ++packetHandled;
+            return APP_PACKET_EVENT_ACK;
+        default:
+            break;
+    }
+    ++packetHandled;
+    return APP_PACKET_EVENT_NONE;
+}
+
+/* At most one application packet per call. Hardware and stack can run
+ * again between calls. Release the queue before invoking any reply API. */
+APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BYTE *rangeRssi)
+{
+    RECEIVED_MESSAGE message;
+    BYTE payload[RX_BUFFER_SIZE], source[MY_ADDRESS_LENGTH];
+    BYTE i, sourceLength;
+    APP_PACKET_EVENT event = APP_PACKET_EVENT_NONE;
+
+#if defined(__PIC32MX__) && defined(MRF24J40)
+    if (!MRF24J40_SpiRecoveryTask())
+    {
+        APP_RX_DiagnosticsTask();
+        return event;
+    }
+#endif
+    if (APP_RX_MessageAvailable())
+    {
+        message = appRxMessage;
+        if (message.Payload == NULL || message.PayloadSize == 0 ||
+            message.PayloadSize > sizeof(payload) ||
+            (message.flags.bits.srcPrsnt && message.SourceAddress == NULL))
+        {
+            APP_RX_DiscardMessage();
+            ++packetRejected;
+        }
+        else
+        {
+            for (i = 0; i < message.PayloadSize; ++i)
+                payload[i] = message.Payload[i];
+            message.Payload = payload;
+            sourceLength = message.flags.bits.srcPrsnt ?
+                (message.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH) : 0;
+            for (i = 0; i < sourceLength; ++i)
+                source[i] = message.SourceAddress[i];
+            message.SourceAddress = sourceLength ? source : NULL;
+            APP_RX_DiscardMessage();
+            APP_RX_RecordPacket();
+            event = PacketDispatch(&message, mode, peerIndex, rangeRssi);
+        }
+    }
+    APP_RX_DiagnosticsTask();
+    return event;
+}
+/* END APP_PACKET_DISPATCH */
 //unsigned char msg[] = "MiWi Rocks!";
 /*********************************************************************
 * Function:         void TempDemo(void)
@@ -246,7 +456,7 @@ void TempDemo(void)
 //    char buf1[17], buf2[17];
     int16_t temp_, batt_;
     BYTE Pkt_Loss_Cnt = 0;
-    BYTE index;
+    APP_PACKET_EVENT event;
     APP_TEMP_RECORD displayRecord;
 
 	/*******************************************************************/
@@ -289,7 +499,15 @@ void TempDemo(void)
     
     while(Run_Demo)
     {
-        APP_RX_DiagnosticsTask();
+        event = APP_PacketDispatchTask(APP_PACKET_TEMP_DEMO, 0, NULL);
+        if (event == APP_PACKET_EVENT_EXIT)
+        {
+            Run_Demo = FALSE;
+            LCDBacklightON();
+            LCDDisplay((char *)"   Exiting....     Temp Demo  ", 0, 0);
+            LCDBacklightOFF();
+            break;
+        }
         /*******************************************************************/
         // Read current tickcount
         /*******************************************************************/
@@ -422,175 +640,15 @@ void TempDemo(void)
             tick1 = MiWi_TickGet();
             while(Run_Demo)
             {
-        APP_RX_DiagnosticsTask();
-                if(APP_RX_MessageAvailable())
-                {
-                    if (APP_TempHandleMessage(&appRxMessage))
-                        APP_RX_RecordPacket();
-                    else if(appRxMessage.Payload[0] == ACK_PKT)
-                        Run_Demo = FALSE;
-                        
-                    APP_RX_DiscardMessage();
-                }
-                if ((MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT)))
-                    Run_Demo = FALSE;
-                    
+                event = APP_PacketDispatchTask(APP_PACKET_EXIT_WAIT, 0, NULL);
                 tick2 = MiWi_TickGet();
+                if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT ||
+                    MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT))
+                    Run_Demo = FALSE;
             } 
             return;
         }
 
-        /*******************************************************************/
-        // Check for Incomming Recieve Packet.
-        /*******************************************************************/
-        // Function MiApp_MessageAvailable returns a boolean to indicate if 
-        // a packet has been received by the transceiver. If a packet has 
-        // been received, all information will be stored in the rxFrame, 
-        // structure of RECEIVED_MESSAGE.
-        /*******************************************************************/
-        if(APP_RX_MessageAvailable())
-        {
-            if (APP_TempHandleMessage(&appRxMessage))
-            {
-                APP_RX_RecordPacket();
-                APP_RX_DiscardMessage();
-                continue;
-            }
-
-            /*******************************************************************/	
-            // Check if Message from known Connection
-            /*******************************************************************/    
-            index = 0xFF;
-            for(i = 0; i < CONNECTION_SIZE; i++)
-			{
-				if((appRxMessage.flags.bits.srcPrsnt && appRxMessage.flags.bits.altSrcAddr && appRxMessage.SourceAddress != NULL) && (ConnectionTable[i].status.bits.isValid) &&
-                        (ConnectionTable[i].AltAddress.v[0] == appRxMessage.SourceAddress[0]) &&
-                        (ConnectionTable[i].AltAddress.v[1] == appRxMessage.SourceAddress[1])
-                )
-				{
-                    index = i;
-                    CheckPKT(index);
-                    break;
-                }
-            }
-			
-            if (index == 0xFF)
-                APP_RX_DiscardMessage();
-        }
-    }   
-}
-void CheckPKT(BYTE i)
-{
-    BYTE rssi = 0;
-    BOOL val;
-    uint32_t timestamp;
-    BYTE payload[RX_BUFFER_SIZE];
-    BYTE source[MY_ADDRESS_LENGTH];
-    BYTE payloadLength;
-    BYTE sourceLength;
-    BYTE j;
-    payloadLength = appRxMessage.PayloadSize;
-    sourceLength = 0;
-    if (appRxMessage.flags.bits.srcPrsnt && appRxMessage.SourceAddress != NULL)
-        sourceLength = appRxMessage.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH;
-    rssi = appRxMessage.PacketRSSI;
-    if (payloadLength == 0 || payloadLength > sizeof(payload))
-    {
-        APP_RX_DiscardMessage();
-        return;
-    }
-    for (j = 0; j < payloadLength; j++)
-        payload[j] = appRxMessage.Payload[j];
-    for (j = 0; j < sourceLength; j++)
-        source[j] = appRxMessage.SourceAddress[j];
-    APP_RX_DiscardMessage();
-    APP_RX_RecordPacket();
-    /*******************************************************************/	
-    // Check if Exit Demo Packet
-    /*******************************************************************/   
-    if (payload[0] == CONFIG_PKT && payloadLength >= 8)
-    {
-        processConfigPayload(payload);
-      
-//        nvmGetMyPANID(myPANID.v);
-//        nvmGetCurrentChannel(&currentChannel);
-//        nvmGetMyShortAddress(myShortAddress.v); // if different, make new variable
-//        nvmGetRole(&role);
-//        nvmGetSecurity(&security);
-        Nop();
-        LCDDisplay((char *)"Set config", 0, 0);
-//        Reset();
-    }
-    else if (payload[0] == REQCONFIG_PKT && sourceLength == 2)
-    {
-        sendReplyConfigTo(source);
-        LCDDisplay((char *)"Read config", 0, 0);
-
-    }
-    else if (payload[0] == PING_PKT && sourceLength == 2)
-    {
-        // Send PONG reply to sender
-        sendPONGTo(source);
-
-        LCDDisplay((char *)"Ping? Pong!", 0, FALSE);
-
-
-    }
-    else if(payload[0] == EXIT_PKT)
-    {
-        MiApp_FlushTx();
-        MiApp_WriteData(ACK_PKT);
-        val = MiApp_UnicastConnection(0, security);
-        if(val == 1) {
-            LED1 ^= 1; // Toggle LED1 if unicast was successful
-        }
-        Run_Demo = FALSE;
-        LCDBacklightON();
-        LCDDisplay((char *)"   Exiting....     Temp Demo  ", 0, FALSE);
-        LCDBacklightOFF();
-    }
-    else if (payload[0] == RTCCTIME_PKT && payloadLength >= 5)
-    {
-        // Extract timestamp (bytes 1-4)
-        timestamp = 
-            ((uint32_t)payload[1] << 24) |
-            ((uint32_t)payload[2] << 16) |
-            ((uint32_t)payload[3] << 8)  |
-            ((uint32_t)payload[4]);
-
-        // Call a function to set the RTCC
-        RTCC_SetFromMiWiTimestamp(timestamp);
-        LCDDisplay((char *)"RTCC updated!", 0, FALSE);
-    }
-    else if(payload[0] == RANGE_PKT)
-    {
-        // Get RSSI value from Recieved Packet
-
-        #if defined(MRF89XA)
-            rssi = rssi<<1;
-        #endif
-        NodeTemp[0].Rssi = rssi;
-
-        // ---- Show RSSI Strength, RangeDemo style ----
-        {     
-            LCDErase();
-#if defined(MRF24J40)
-            if(rssi > 120) 
-                sprintf((char *)&(LCDText[0]), (far rom char*)"Strength: High");
-            else if(rssi > 60) 
-                sprintf((char *)&(LCDText[0]), (far rom char*)"Strength: Medium");
-            else 
-                sprintf((char *)&(LCDText[0]), (far rom char*)"Strength: Low");
-#else
-            if(rssi > 100) strcpy(strength, "High");
-            else if(rssi > 60) strcpy(strength, "Medium");
-            else strcpy(strength, "Low");
-#endif         
-            sprintf((char *)&(LCDText[16]), (far rom char*)"Rcv RSSI: %3d", rssi);
-            LCDUpdate();
-
-
-        }
     }
 }
 #if defined(__PIC32MX__)
@@ -821,7 +879,9 @@ int FindConnectionIndexByShortAddr(uint8_t* addr)
     int i;
     for(i = 0; i < CONNECTION_SIZE; i++)
     {
-        if(ConnectionTable[i].status.bits.isValid)
+        if(ConnectionTable[i].status.bits.isValid &&
+           ConnectionTable[i].status.bits.shortAddressValid &&
+           ConnectionTable[i].PANID.Val == myPANID.Val)
         {
             // Usually compare short address (2 bytes)
             if(ConnectionTable[i].AltAddress.v[0] == addr[0] &&
@@ -902,13 +962,18 @@ void processConfigPKT(void)
 
 void processConfigPayload(const BYTE *payload)
 {
+    (void)ProcessConfigPayloadFrom(payload, 0);
+}
+
+static BOOL ProcessConfigPayloadFrom(const BYTE *payload, BYTE peerIndex)
+{
     BOOL val;
 //    BYTE security;
     
     // [1],[2] = address (can ignore or check if addressed to self)
     uint16_t addr = (WORD)payload[1] | ((WORD)payload[2] << 8);
     if (addr != myShortAddress.Val)
-        return; // Not for me, ignore
+        return FALSE; // Not for me, ignore
     myPANID.Val         = ((WORD)payload[3]) | (((WORD)payload[4]) << 8);
     currentChannel      = payload[5];
     role                = payload[6];
@@ -935,9 +1000,9 @@ void processConfigPayload(const BYTE *payload)
     MiApp_WriteData((BYTE)role);                   // 6: role
     MiApp_WriteData((BYTE)security ? 1 : 0);        // 7: security (0 or 1)
 
-    // Usually PAN Coordinator is index 0 in ConnectionTable
-    val = MiApp_UnicastConnection(0, FALSE);
+    val = MiApp_UnicastConnection(peerIndex, FALSE);
     Nop();
+    return val;
 }
 
 

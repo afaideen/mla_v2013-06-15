@@ -207,6 +207,7 @@ void APP_RX_DiagnosticsTask(void)
 {
 #if defined(ENABLE_CONSOLE)
         DWORD tempOk, tempBad;
+        DWORD pktHandled, pktRejected, pktIgnored, pktReplyFailed;
         BYTE tempActive;
 #endif
 #ifdef MIWI_PRO_ASYNC_TX
@@ -284,6 +285,11 @@ void APP_RX_DiagnosticsTask(void)
                     "[TEMP] ok=%lu bad=%lu nodes=%u\r\n",
                     (unsigned long)tempOk, (unsigned long)tempBad,
                     (unsigned int)tempActive);
+                APP_PacketGetStats(&pktHandled, &pktRejected, &pktIgnored, &pktReplyFailed);
+                sprintf(rxReport + strlen(rxReport),
+                    "[PKT] handled=%lu reject=%lu ignored=%lu replyFail=%lu\r\n",
+                    (unsigned long)pktHandled, (unsigned long)pktRejected,
+                    (unsigned long)pktIgnored, (unsigned long)pktReplyFailed);
                 rxReportPos = 0;
             }
 #endif
@@ -299,7 +305,6 @@ void APP_RX_DiagnosticsTask(void)
 /*** Main Application Entry ***/
 void main(void)
 {
-    uint32_t timestamp;
     BOOL lastView = 0xFF;
     BOOL showTimeView = FALSE;
     MIWI_TICK t_cycle = {0};
@@ -318,12 +323,6 @@ void main(void)
     BOOL res;
 	BOOL useStoredNetwork = FALSE;
     
-    BYTE pktType;
-    BYTE payloadLength;
-    BYTE sourceLength;
-    BYTE copyIndex;
-    BYTE packetPayload[RX_BUFFER_SIZE];
-    BYTE packetSource[MY_ADDRESS_LENGTH];
     
 
 	// Board and LCD initialization
@@ -404,84 +403,8 @@ void main(void)
         }
 #endif
 
-        if(networkJoined)
-        {
-            Nop();
-            if(APP_RX_MessageAvailable())
-            {
-                if (APP_TempHandleMessage(&appRxMessage))
-                {
-                    APP_RX_RecordPacket();
-                    APP_RX_DiscardMessage();
-                }
-                else
-                {
-                /* Copy before releasing the application slot. Reply APIs can poll the stack. */
-                payloadLength = appRxMessage.PayloadSize;
-                sourceLength = 0;
-                if (appRxMessage.flags.bits.srcPrsnt && appRxMessage.SourceAddress != NULL)
-                    sourceLength = appRxMessage.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH;
-                if (payloadLength > 0 && payloadLength <= sizeof(packetPayload))
-                {
-                    for (copyIndex = 0; copyIndex < payloadLength; copyIndex++)
-                        packetPayload[copyIndex] = appRxMessage.Payload[copyIndex];
-                    for (copyIndex = 0; copyIndex < sourceLength; copyIndex++)
-                        packetSource[copyIndex] = appRxMessage.SourceAddress[copyIndex];
-                }
-                else
-                    payloadLength = 0;
-                APP_RX_DiscardMessage();
-                if (payloadLength != 0)
-                {
-                pktType = packetPayload[0];
-                APP_RX_RecordPacket();
-                
-                // Expecting: [0]=CMD, [1]=PANID_LSB, [2]=PANID_MSB, [3]=CHANNEL,
-                //            [4]=SHORT_LSB, [5]=SHORT_MSB, [6]=ROLE, [7]=SECURITY
-                if (pktType == CONFIG_PKT && payloadLength >= 8)
-                {
-                    processConfigPayload(packetPayload);
-                    LCDDisplay((char *)"Set config", 0, 0);
-                    
-                }
-                else if (pktType == REQCONFIG_PKT && sourceLength == 2)
-                {
-                    sendReplyConfigTo(packetSource);
-                    LCDDisplay((char *)"Read config", 0, 0);
-                    
-                }
-                else if (pktType == RTCCTIME_PKT && payloadLength >= 5)
-                {
-                    // Extract timestamp (bytes 1-4)
-                    timestamp = 
-                        ((uint32_t)packetPayload[1] << 24) |
-                        ((uint32_t)packetPayload[2] << 16) |
-                        ((uint32_t)packetPayload[3] << 8)  |
-                        ((uint32_t)packetPayload[4]);
-
-                    // Call a function to set the RTCC
-                    RTCC_SetFromMiWiTimestamp(timestamp);
-                    LCDDisplay((char *)"RTCC updated!", 0, 0);
-                   
-
-                }
-                else if (pktType == PING_PKT && sourceLength == 2)
-                {
-                    // Send PONG reply to sender
-                    sendPONGTo(packetSource);
-                    LCDDisplay((char *)"Ping? Pong!", 0, 0);                    
-                    
-                }
-                } /* valid copied payload */
-                } /* non-temperature packet */
-            }
-
-            Nop();
-
-        }
-
         if (networkJoined)
-            APP_RX_DiagnosticsTask();
+            (void)APP_PacketDispatchTask(APP_PACKET_NORMAL, 0, NULL);
         switch (state)
 		{
 			case APP_STATE_INIT:
@@ -505,6 +428,7 @@ void main(void)
                     }
                 }
                 APP_TempReset();
+                APP_PacketResetStats();
                 MiApp_ProtocolInit(useStoredNetwork);    
 				if(useStoredNetwork) {
 					LCDDisplay((char *)"Network Restored!", 0, 400);
@@ -947,7 +871,7 @@ static void App_WaitForConnection(void)
 //    DelayMs(500);
     while(!DelayMsAsyn(&t1, 2000))
     {        
-        MiWiPROTasks();        
+        (void)APP_PacketDispatchTask(APP_PACKET_QUIET, 0, NULL);
     }
 }
 static void ShowMenuText(MENU_OPTION menuIndex)
@@ -973,7 +897,8 @@ static void App_ShowNodeInfo(void)
     sprintf((char *)&(LCDText[16]), (const far rom char *)"Address: %02x%02x", myShortAddress.v[1], myShortAddress.v[0]);
     LCDUpdate();
 	// Wait for SW1 or SW2 to exit (user control, not timer)
-	while(ButtonPressed() == 0);
+	while(ButtonPressed() == 0)
+        (void)APP_PacketDispatchTask(APP_PACKET_QUIET, 0, NULL);
 }
 
 #include "NVM.h"
