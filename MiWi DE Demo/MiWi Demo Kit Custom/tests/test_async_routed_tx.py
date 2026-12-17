@@ -62,7 +62,20 @@ static MIWI_TICK MiWi_TickGet(void) { MIWI_TICK t; t.Val=tick;return t; }
 static DWORD MiWi_TickGetDiff(MIWI_TICK a,MIWI_TICK b) {return a.Val-b.Val;}
 static BYTE TxData,TxBuffer[51], radioResult, blocked, wire[56], wireLength, wireType;
 static WORD_VAL wireDest;
-static BYTE starts, releases;
+static BYTE starts, releases, diagnosticReads;
+typedef struct { BYTE txStatus, retryCount; } MRF24J40_TX_SNAPSHOT;
+static BYTE mockFailure=3;
+static BYTE MRF24J40_GetTxDiagnostics(BOOL async, MRF24J40_TX_SNAPSHOT *out)
+{
+    assert(async && radioResult && radioResult!=MRF_TX_PENDING);
+    ++diagnosticReads;
+    out->txStatus=0; out->retryCount=0;
+    if(radioResult==MRF_TX_TIMEOUT) return 6;
+    if(radioResult==MRF_TX_OK) {out->txStatus=0x80;out->retryCount=2;return 1;}
+    if(mockFailure==3) {out->txStatus=0xC1;out->retryCount=3;}
+    if(mockFailure==2) out->txStatus=0x21;
+    return mockFailure;
+}
 static BOOL MRF24J40_StartAsyncTx(BYTE *dest,WORD_VAL pan,BOOL sec,BYTE type,BYTE *p,BYTE len)
 {
     (void)sec; assert(pan.Val==myPANID.Val);
@@ -81,6 +94,9 @@ int main(void)
 {
     BYTE p[40],i;
     MIWI_ASYNC_TX_STATS stats;
+    MIWI_ASYNC_MAC_INFO info;
+    BYTE seq;
+    assert(!MiWiPRO_PopAsyncMacInfo(&info));
     (void)valid;
     memset(p,0x55,sizeof p);
     memset(FamilyTree,0xFF,sizeof FamilyTree);
@@ -117,6 +133,14 @@ int main(void)
     MiWiPRO_DirectTxTask();MiWiPRO_DirectTxTask();
     assert(directStats.indirectStored==2 && !directCount && !radioResult);
     assert(indirectMessages[0].PayLoadSize==51 && indirectMessages[0].PayLoad[1]==6);
+    assert(!MiWiPRO_PopAsyncMacInfo(NULL));
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.path==MIWI_MAC_DIRECT);
+    assert(info.destination==1 && info.nextHop==1 && info.sequence==0);
+    assert(info.macResult==1 && info.txStatus==0x80 && info.retryCount==2);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.path==MIWI_MAC_ROUTED);
+    assert(info.destination==0x201 && info.nextHop==0x100 && info.connectionIndex==1);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.destination==0x281);
+    assert(!MiWiPRO_PopAsyncMacInfo(&info));
     TxData=5;memset(TxBuffer,0xA5,5);
     assert(AsyncIndirectPoll(2,1));
     MiWiPRO_DirectTxTask();
@@ -140,6 +164,15 @@ int main(void)
     assert(MiWiPRO_QueueUnicast(0,0,p,1));blocked=1;
     MiWiPRO_DirectTxTask();tick+=21;MiWiPRO_DirectTxTask();
     assert(!directCount && directStats.macTimeout==1);blocked=0;
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.path==MIWI_MAC_INDIRECT);
+    assert(info.destination==0x81 && info.nextHop==0x81 && info.macResult==3);
+    assert(info.retryCount==3 && info.txStatus==0xC1 && info.radioResult==MRF_TX_FAILED);
+    seq=info.sequence;
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.sequence==seq && info.macResult==1);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.path==MIWI_MAC_DIRECT);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.path==MIWI_MAC_INDIRECT);
+    assert(info.destination==0x82 && info.connectionIndex==4);
+    assert(!MiWiPRO_PopAsyncMacInfo(&info));
     FamilyTree[2]=1;
     RouterFailures[1]=2;assert(MiWiPRO_QueueUnicast(1,0,p,1));MiWiPRO_DirectTxTask();
     radioResult=MRF_TX_FAILED;MiWiPRO_DirectTxTask();
@@ -160,6 +193,33 @@ int main(void)
     MiWiPRO_DirectTxTask();assert(!directCount && directStats.delivered==4);
     RoutingTable[0]=0;assert(FindRoutingPath(2)==0xFF);
     RoutingTable[0]=2;assert(FindRoutingPath(2)==1);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.nextHop==0x100);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.nextHop==0x100 && info.macResult==3);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.nextHop==0x300 && info.destination==0x201);
+    assert(!MiWiPRO_PopAsyncMacInfo(&info) && !MiWiPRO_AsyncMacDrops());
+    /* Network ACK wins delivery, while the MAC result remains observable. */
+    mockFailure=2;
+    assert(MiWiPRO_QueueDirect(0,0,p,1));MiWiPRO_DirectTxTask();
+    directAckSeen=1;radioResult=MRF_TX_FAILED;MiWiPRO_DirectTxTask();
+    assert(!directCount && directStats.delivered==5);
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==2 && info.txStatus==0x21);
+    mockFailure=5;
+    assert(MiWiPRO_QueueDirect(0,0,p,1));MiWiPRO_DirectTxTask();
+    radioResult=MRF_TX_FAILED;MiWiPRO_DirectTxTask();
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==5 && !info.txStatus);
+    MiWiPRO_DirectTxTask();radioResult=MRF_TX_TIMEOUT;MiWiPRO_DirectTxTask();
+    assert(MiWiPRO_PopAsyncMacInfo(&info) && info.macResult==6 && !info.retryCount);
+    MiWiPROAckRequired=0;MiWiPROSeqNum=252;
+    for(i=0;i<MIWI_ASYNC_TX_DEPTH+2;i++){
+        assert(MiWiPRO_QueueDirect(0,0,p,1));MiWiPRO_DirectTxTask();
+        radioResult=MRF_TX_OK;MiWiPRO_DirectTxTask();
+    }
+    assert(MiWiPRO_AsyncMacDrops()==2 && diagnosticReads==releases);
+    for(i=0;i<MIWI_ASYNC_TX_DEPTH;i++){
+        assert(MiWiPRO_PopAsyncMacInfo(&info) && info.sequence==(BYTE)(254+i));
+    }
+    assert(!MiWiPRO_PopAsyncMacInfo(&info));
+    puts("PASS: asynchronous MAC diagnostics, ACK precedence, retries and FIFO overflow");
     puts("PASS: alternate retry, final address, no route and restored tree");
     puts("PASS: direct and routed ACK, next-hop header, sleeping hop, indirect reserve/poll/time sync, MAC ownership, retry, stale peer, route failure and start deadline");
     return 0;

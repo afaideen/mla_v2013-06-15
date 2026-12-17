@@ -87,6 +87,24 @@ typedef struct
     DWORD indirectMacOK, indirectMacFailed;
     BYTE queued, peak, state;
 } MIWI_ASYNC_TX_STATS;
+/* Foreground only. One record per completed radio attempt, including
+ * retries. This is MAC evidence, independent of subsequent network ACKs.
+ * No record for queue rejection, storage, expiry or a failed start.
+ * Drain before the next MIWI_ASYNC_TX_DEPTH completions to avoid loss. */
+#define MIWI_MAC_DIRECT   0u
+#define MIWI_MAC_ROUTED   1u
+#define MIWI_MAC_INDIRECT 2u
+typedef struct
+{
+    WORD destination, nextHop;
+    BYTE connectionIndex, sequence, path;
+    BYTE radioResult; /* MRF_TX_* from PollTx */
+    BYTE macResult;   /* MRF_MAC_RESULT from GetTxDiagnostics */
+    BYTE txStatus, retryCount; /* hardware retries, zero without TXSTAT */
+} MIWI_ASYNC_MAC_INFO;
+BOOL MiWiPRO_PopAsyncMacInfo(MIWI_ASYNC_MAC_INFO *out);
+DWORD MiWiPRO_AsyncMacDrops(void);
+
 BOOL MiWiPRO_CanQueueDirect(BYTE index);
 BOOL MiWiPRO_QueueUnicast(BYTE index, BOOL secure, const BYTE *payload, BYTE length);
 BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE length);

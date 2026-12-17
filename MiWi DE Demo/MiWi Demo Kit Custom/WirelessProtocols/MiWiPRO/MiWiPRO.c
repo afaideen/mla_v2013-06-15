@@ -237,6 +237,9 @@
     static MIWI_TICK directAckStart, directStartTick;
     static BOOL directStartWaiting;
     static MIWI_ASYNC_TX_STATS directStats;
+    static MIWI_ASYNC_MAC_INFO macHistory[MIWI_ASYNC_TX_DEPTH];
+    static BYTE macOldest, macCount;
+    static DWORD macDrops;
     static BYTE directFrame[TX_BUFFER_SIZE + MIWI_PRO_HEADER_LEN];
     #if defined(ENABLE_INDIRECT_MESSAGE)
         static BOOL asyncIndirectOwned[INDIRECT_MESSAGE_SIZE];
@@ -4822,6 +4825,8 @@ EndOfSearchLoop:
         MiWiPROStateMachine.Val = 0;
 #ifdef MIWI_PRO_ASYNC_TX
         directHead = directTail = directCount = directState = 0;
+        macOldest = macCount = 0;
+        macDrops = 0;
         directAckSeen = FALSE;
         directStartWaiting = FALSE;
 #if defined(ENABLE_INDIRECT_MESSAGE)
@@ -6032,6 +6037,47 @@ BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE leng
     return MiWiPRO_QueueUnicast(index, secure, payload, length);
 }
 
+BOOL MiWiPRO_PopAsyncMacInfo(MIWI_ASYNC_MAC_INFO *out)
+{
+    if (!out || !macCount)
+        return FALSE;
+    *out = macHistory[macOldest];
+    macOldest = (macOldest + 1u) % MIWI_ASYNC_TX_DEPTH;
+    --macCount;
+    return TRUE;
+}
+
+DWORD MiWiPRO_AsyncMacDrops(void)
+{
+    return macDrops;
+}
+
+/* Both MAC owners call this before releasing the driver's async latch.
+ * A slow reader loses the oldest diagnostic without blocking radio traffic. */
+static void RecordAsyncMac(BYTE result, BYTE path, BYTE index, BYTE sequence,
+                           WORD destination, WORD nextHop)
+{
+    MRF24J40_TX_SNAPSHOT sample;
+    MIWI_ASYNC_MAC_INFO *info;
+    if (macCount == MIWI_ASYNC_TX_DEPTH)
+    {
+        macOldest = (macOldest + 1u) % MIWI_ASYNC_TX_DEPTH;
+        --macCount;
+        ++macDrops;
+    }
+    info = &macHistory[(macOldest + macCount) % MIWI_ASYNC_TX_DEPTH];
+    info->macResult = (BYTE)MRF24J40_GetTxDiagnostics(TRUE, &sample);
+    info->txStatus = sample.txStatus;
+    info->retryCount = sample.retryCount;
+    info->radioResult = result;
+    info->path = path;
+    info->connectionIndex = index;
+    info->sequence = sequence;
+    info->destination = destination;
+    info->nextHop = nextHop;
+    ++macCount;
+}
+
 /* Match legacy routing failure policy without synchronous EEPROM writes. */
 static void AsyncRouteFailure(BYTE hop)
 {
@@ -6170,8 +6216,15 @@ static BOOL AsyncIndirectTask(void)
         result = MRF24J40_PollTx();
         if (result == MRF_TX_PENDING)
             return TRUE;
-        MRF24J40_ReleaseTx();
         slot = asyncIndirectActive;
+        message = &indirectMessages[slot];
+        {
+            WORD_VAL child;
+            memcpy(child.v, message->DestAddress, 2);
+            RecordAsyncMac(result, MIWI_MAC_INDIRECT, asyncIndirectPeer[slot],
+                           message->PayLoad[10], child.Val, child.Val);
+        }
+        MRF24J40_ReleaseTx();
         asyncIndirectActive = 0xFF;
         if (result == MRF_TX_OK)
         {
@@ -6240,6 +6293,15 @@ void MiWiPRO_DirectTxTask(void)
         result = MRF24J40_PollTx();
         if (result == MRF_TX_PENDING)
             return;
+        nextHop.Val = entry->address.Val;
+        if (entry->routeHop < NUM_COORDINATOR)
+        {
+            nextHop.v[0] = 0;
+            nextHop.v[1] = entry->routeHop;
+        }
+        RecordAsyncMac(result, entry->routeHop < NUM_COORDINATOR ?
+                       MIWI_MAC_ROUTED : MIWI_MAC_DIRECT, entry->connectionIndex,
+                       directSequence, entry->address.Val, nextHop.Val);
         MRF24J40_ReleaseTx();
         /* A matching network ACK proves delivery even if the radio missed
          * the lower-layer ACK. Do not retransmit that message. */
