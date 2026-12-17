@@ -418,6 +418,7 @@
     #define MRF_TX_OK       2
     #define MRF_TX_FAILED   3
     #define MRF_TX_TIMEOUT  4
+    BOOL MRF24J40_StartAssociation(BYTE *destination, WORD_VAL pan, BYTE *request, BYTE length);
     BOOL MRF24J40_StartBeaconRequest(BYTE command, BYTE channel);
     BOOL MRF24J40_StartAsyncTx(BYTE *destination, WORD_VAL pan, BOOL secure,
                               BYTE packetType, BYTE *payload, BYTE length);

@@ -9,7 +9,7 @@ h = (stack / "MiWiPRO.h").read_text()
 c = (stack / "MiWiPRO.c").read_text()
 radio = (root / "Transceivers/MRF24J40/MRF24J40.c").read_text()
 demo = (root / "DemoCustom.c").read_text()
-assert "else if (scanPending || waitForRescan)" in demo
+assert "else if (scanPending || waitForRescan || selectingParent || joiningParent)" in demo
 assert "scanPending = MiWiPRO_ScanStart(11, scanChannelBitmap)" in demo
 
 stubs = r"""

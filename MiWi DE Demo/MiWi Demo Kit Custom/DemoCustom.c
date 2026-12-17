@@ -90,7 +90,18 @@ static void App_ChannelSelect(void);
 static BOOL App_SetChannel(BYTE channel);
 static BOOL App_NetworkSetup(void);
 #ifdef MIWI_PRO_ASYNC_TX
-static BOOL scanPending, waitForRescan;
+static BOOL scanPending, waitForRescan, selectingParent, joiningParent;
+static BYTE parentChoice;
+
+static void ShowParentChoice(void)
+{
+    ACTIVE_SCAN_RESULT *r = &ActiveScanResults[parentChoice];
+    LCDErase();
+    sprintf((char *)LCDText, "PAN:%02x%02x ID:%02x%02x", r->PANID.v[1], r->PANID.v[0],
+            r->Address[1], r->Address[0]);
+    sprintf((char *)&LCDText[16], "SW1:Join SW2:Nxt");
+    LCDUpdate();
+}
 #endif
 /* Connection settle is a timed main-loop state. */
 static void App_ShowNodeInfo(void);
@@ -544,7 +555,7 @@ void main(void)
 					state = APP_STATE_WAIT_FOR_CONNECTION;
 				}
 #ifdef MIWI_PRO_ASYNC_TX
-                else if (scanPending || waitForRescan)
+                else if (scanPending || waitForRescan || selectingParent || joiningParent)
                     break;
 #endif
 				else
@@ -776,10 +787,52 @@ static BOOL App_SetChannel(BYTE channel)
 // 3. Network setup: create or join
 static BOOL App_NetworkSetup(void)
 {              
-    BYTE sw, scanresult = 0, j, k;
-    BOOL networkJoined = FALSE, joined = FALSE;
+    BYTE sw, scanresult = 0;
+    BOOL networkJoined = FALSE;
+#ifndef MIWI_PRO_ASYNC_TX
+    BYTE j, k;
+    BOOL joined = FALSE;
+#endif
     DWORD scanChannelBitmap;
 #ifdef MIWI_PRO_ASYNC_TX
+    if (joiningParent)
+    {
+        MIWI_ASSOC_STATUS result;
+        if (MiApp_MessageAvailable()) MiApp_DiscardMessage();
+        result = MiWiPRO_AssociationTask();
+        APP_RX_DiagnosticsTask();
+        if (result == MIWI_ASSOC_BUSY) return FALSE;
+        joiningParent = FALSE;
+        if (result != MIWI_ASSOC_JOINED) goto join_failed;
+        LCDDisplay((char *)"Joined Network", 0, 0);
+        MiApp_FlushTx();
+        MiApp_WriteData(EXIT_IDENTIFY_MODE);
+        MiApp_WriteData(myPANID.v[1]);
+        MiApp_WriteData(myPANID.v[0]);
+        MiApp_BroadcastPacket(FALSE);
+        return TRUE;
+    }
+    if (selectingParent)
+    {
+        if (MiApp_MessageAvailable()) MiApp_DiscardMessage();
+        APP_RX_DiagnosticsTask();
+        sw = ButtonPressed();
+        if (sw == SW2)
+        {
+            parentChoice = MiWiPRO_SelectParent(0xFFFF, parentChoice);
+            if (parentChoice == 0xFF) parentChoice = MiWiPRO_SelectParent(0xFFFF, 0xFF);
+            if (parentChoice == 0xFF) goto join_failed;
+            ShowParentChoice();
+        }
+        else if (sw == SW1)
+        {
+            selectingParent = FALSE;
+            joiningParent = MiWiPRO_AssociationStart(parentChoice);
+            if (!joiningParent) goto join_failed;
+            LCDDisplay((char *)"Joining...", 0, 0);
+        }
+        return FALSE;
+    }
     if (waitForRescan)
     {
         if (ButtonPressed() != SW2) return FALSE;
@@ -801,7 +854,18 @@ static BOOL App_NetworkSetup(void)
             LCDDisplay((char *)"Scan failed", 0, 250);
             return FALSE;
         }
-        goto select_network;
+        parentChoice = MiWiPRO_SelectParent(0xFFFF, 0xFF);
+        if (parentChoice != 0xFF)
+        {
+            selectingParent = TRUE;
+            ShowParentChoice();
+            return FALSE;
+        }
+join_failed:
+        selectingParent = FALSE;
+        waitForRescan = TRUE;
+        LCDDisplay((char *)"No join         SW2: Re-Scan", 0, 0);
+        return FALSE;
     }
 #endif
 
@@ -853,10 +917,8 @@ start_scan:
 #ifdef MIWI_PRO_ASYNC_TX
             scanPending = MiWiPRO_ScanStart(11, scanChannelBitmap);
             return FALSE; /* Main loop distinguishes pending from failure. */
-select_network:
 #else
             scanresult = MiApp_SearchConnection(11, scanChannelBitmap);
-#endif
 	        if(scanresult > 0)
 	        {
 		        for(j = 0; j < scanresult; j++)
@@ -981,14 +1043,10 @@ select_network:
 	        else
 	        {
 		        LCDDisplay((char *)"No Network FoundSW2: Re-Scan", 0, 100);
-#ifdef MIWI_PRO_ASYNC_TX
-                waitForRescan = TRUE;
-                return FALSE;
-#else
                 while (ButtonPressed() != SW2);
                 goto create_or_join;
-#endif
 	        }
+#endif
         }
 
 

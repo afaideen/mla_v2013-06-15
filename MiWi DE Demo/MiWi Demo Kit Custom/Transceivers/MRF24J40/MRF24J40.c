@@ -1592,6 +1592,21 @@ void HandleSecurity(void);
     }
 
 #if defined(__PIC32MX__)
+    /* Association uses a long source until a short address is assigned. */
+    BOOL MRF24J40_StartAssociation(BYTE *destination, WORD_VAL pan, BYTE *request, BYTE length)
+    {
+        MAC_TRANS_PARAM param;
+        param.flags.Val = 0;
+        param.flags.bits.packetType = PACKET_TYPE_COMMAND;
+        param.flags.bits.ackReq = 1;
+        param.flags.bits.sourcePrsnt = 1;
+        param.altDestAddr = TRUE;
+        param.altSrcAddr = FALSE;
+        param.DestAddress = destination;
+        param.DestPANID.Val = pan.Val;
+        return SendPacketInternal(param, request, length, TRUE);
+    }
+
     /* Same frame as SendMACPacket with a NULL destination and mode 0.
      * SendPacketInternal copies the payload into the FIFO before returning. */
     BOOL MRF24J40_StartBeaconRequest(BYTE command, BYTE channel)

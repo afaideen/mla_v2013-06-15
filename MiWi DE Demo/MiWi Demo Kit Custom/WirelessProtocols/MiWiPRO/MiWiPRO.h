@@ -138,6 +138,18 @@ typedef enum
     MIWI_SCAN_IDLE, MIWI_SCAN_BUSY, MIWI_SCAN_DONE,
     MIWI_SCAN_CANCELLED, MIWI_SCAN_FAILED
 } MIWI_SCAN_STATUS;
+
+typedef enum
+{
+    MIWI_ASSOC_IDLE, MIWI_ASSOC_BUSY, MIWI_ASSOC_JOINED,
+    MIWI_ASSOC_DENIED, MIWI_ASSOC_TIMEOUT, MIWI_ASSOC_FAILED
+} MIWI_ASSOC_STATUS;
+/* Current channel only. PAN 0xFFFF allows any PAN for initial commissioning.
+ * Pass 0xFF to start ranking, then the last returned index for the next choice.
+ * Service MiApp_MessageAvailable between task calls until terminal status. */
+BYTE MiWiPRO_SelectParent(WORD pan, BYTE after);
+BOOL MiWiPRO_AssociationStart(BYTE index);
+MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void);
 BOOL MiWiPRO_ScanStart(BYTE duration, DWORD channels);
 void MiWiPRO_ScanCancel(void);
 MIWI_SCAN_STATUS MiWiPRO_ScanTask(BYTE *count);

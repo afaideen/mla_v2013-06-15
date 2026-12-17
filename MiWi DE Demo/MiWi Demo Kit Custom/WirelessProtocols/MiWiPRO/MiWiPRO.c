@@ -223,7 +223,7 @@
         DWORD remaining;
         MIWI_TICK started;
         BYTE home, duration;
-        BOOL transmitting, cancel, restorePending;
+        BOOL transmitting, cancel, restorePending, associating;
     } activeScan;
     #define DIRECT_TX_IDLE 0
     #define DIRECT_TX_MAC  1
@@ -480,6 +480,190 @@
         }
     #endif
     
+#ifdef MIWI_PRO_ASYNC_TX
+static BOOL legacyJoining;
+/* Only fresh, direct, open coordinators on the selected channel. A
+ * previous-connections-only beacon cannot prove admission after reset. */
+static BOOL ParentEligible(BYTE index)
+{
+    ACTIVE_SCAN_RESULT *r;
+    if (activeScan.status != MIWI_SCAN_DONE || index >= ActiveScanResultIndex ||
+        index >= ACTIVE_SCAN_RESULT_SIZE || currentChannel >= 32 ||
+        !(FULL_CHANNEL_MAP & ((DWORD)1 << currentChannel)))
+        return FALSE;
+    r = &ActiveScanResults[index];
+    return r->Channel == currentChannel && r->PANID.Val != 0xFFFF &&
+        r->Capability.bits.Direct && r->Capability.bits.AllowJoin &&
+        r->Capability.bits.altSrcAddr && !r->Address[0] &&
+        r->Address[1] < NUM_COORDINATOR &&
+        (r->Address[1] ? r->Capability.bits.Role == ROLE_COORDINATOR :
+                         r->Capability.bits.Role == ROLE_PAN_COORDINATOR) &&
+        r->Capability.bits.SecurityEn == MiWiPROCapacityInfo.bits.Security;
+}
+
+/* Descending LQI, then raw MRF RSSI. Scan order breaks exact ties. */
+static BOOL BetterParent(BYTE a, BYTE b)
+{
+    ACTIVE_SCAN_RESULT *x = &ActiveScanResults[a], *y = &ActiveScanResults[b];
+    if (x->LQIValue != y->LQIValue) return x->LQIValue > y->LQIValue;
+    if (x->RSSIValue != y->RSSIValue) return x->RSSIValue > y->RSSIValue;
+    return a < b;
+}
+
+BYTE MiWiPRO_SelectParent(WORD pan, BYTE after)
+{
+    BYTE i, best = 0xFF;
+    if (after != 0xFF && !ParentEligible(after)) return 0xFF;
+    for (i = 0; i < ActiveScanResultIndex && i < ACTIVE_SCAN_RESULT_SIZE; ++i)
+    {
+        if (!ParentEligible(i) || (pan != 0xFFFF && ActiveScanResults[i].PANID.Val != pan))
+            continue;
+        if (after != 0xFF && !BetterParent(after, i)) continue;
+        if (best == 0xFF || BetterParent(i, best)) best = i;
+    }
+    return best;
+}
+
+/* No tentative connection or freezer writes. The RX buffer belongs to
+ * the MAC, so copy a response even if TX completion has not been polled. */
+static struct
+{
+    MIWI_ASSOC_STATUS status;
+    MIWI_TICK started;
+    WORD_VAL pan, parent, assigned;
+    BYTE source[MY_ADDRESS_LENGTH];
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    BYTE peer[ADDITIONAL_NODE_ID_SIZE];
+#endif
+    BOOL transmitting, received, denied;
+} association;
+
+static void AssociationResponse(void)
+{
+    if (!activeScan.associating || association.received ||
+        MACRxPacket.PayloadLen < 4 + ADDITIONAL_NODE_ID_SIZE ||
+        !MACRxPacket.flags.bits.sourcePrsnt || MACRxPacket.altSourceAddress ||
+        !MACRxPacket.SourceAddress || MACRxPacket.SourcePANID.Val != association.pan.Val ||
+        MiWi_TickGetDiff(MiWi_TickGet(), association.started) >= ONE_SECOND)
+        return;
+    association.denied = MACRxPacket.Payload[3] != ASSOCIATION_SUCCESSFUL;
+    if (!association.denied)
+    {
+        association.assigned.v[0] = MACRxPacket.Payload[1];
+        association.assigned.v[1] = MACRxPacket.Payload[2];
+        if (!association.assigned.Val || association.assigned.v[1] >= NUM_COORDINATOR ||
+            association.assigned.Val == association.parent.Val ||
+            (association.assigned.v[0] && association.assigned.v[1] != association.parent.v[1]))
+            return;
+        memcpy(association.source, MACRxPacket.SourceAddress, MY_ADDRESS_LENGTH);
+#if ADDITIONAL_NODE_ID_SIZE > 0
+        memcpy(association.peer, MACRxPacket.Payload + 4, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    }
+    association.received = TRUE;
+}
+
+static MIWI_ASSOC_STATUS AssociationFinish(MIWI_ASSOC_STATUS status)
+{
+    if (status == MIWI_ASSOC_JOINED) activeScan.status = MIWI_SCAN_IDLE;
+    else if (!MiMAC_SetAltAddress(myShortAddress.v, myPANID.v))
+        status = MIWI_ASSOC_FAILED;
+    activeScan.associating = FALSE;
+    association.status = status;
+    return status;
+}
+
+BOOL MiWiPRO_AssociationStart(BYTE index)
+{
+    BYTE request[2 + ADDITIONAL_NODE_ID_SIZE];
+    WORD_VAL unassigned;
+    if (activeScan.associating || legacyJoining || MiWiPROStateMachine.bits.memberOfNetwork ||
+        MiWiPROStateMachine.bits.searchingForNetwork || directCount ||
+        MRF24J40_SpiFaultActive() || !ParentEligible(index) ||
+        findNextNetworkEntry() >= CONNECTION_SIZE) return FALSE;
+#ifdef ENABLE_INDIRECT_MESSAGE
+    if (asyncIndirectActive != 0xFF || asyncIndirectPending != 0xFF) return FALSE;
+#endif
+    association.pan.Val = ActiveScanResults[index].PANID.Val;
+    association.parent.v[0] = 0;
+    association.parent.v[1] = ActiveScanResults[index].Address[1];
+    association.received = FALSE;
+    unassigned.Val = 0xFFFF;
+    request[0] = MAC_COMMAND_ASSOCIATION_REQUEST;
+    request[1] = MiWiPROCapacityInfo.Val;
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    memcpy(request + 2, AdditionalNodeID, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    if (!MiMAC_SetAltAddress(unassigned.v, association.pan.v) ||
+        !MRF24J40_StartAssociation(association.parent.v, association.pan, request, sizeof(request)))
+    {
+        if (MRF24J40_SpiFaultActive()) MRF24J40_ReleaseTx();
+        AssociationFinish(MIWI_ASSOC_FAILED);
+        return FALSE;
+    }
+    association.started = MiWi_TickGet();
+    association.transmitting = activeScan.associating = TRUE;
+    association.status = MIWI_ASSOC_BUSY;
+    return TRUE;
+}
+
+MIWI_ASSOC_STATUS MiWiPRO_AssociationTask(void)
+{
+    BYTE slot, result;
+    if (!activeScan.associating) return association.status;
+    if (association.transmitting)
+    {
+        result = MRF24J40_PollTx();
+        if (result == MRF_TX_PENDING) return MIWI_ASSOC_BUSY;
+        MRF24J40_ReleaseTx();
+        association.transmitting = FALSE;
+        if (result != MRF_TX_OK) return AssociationFinish(MIWI_ASSOC_FAILED);
+    }
+    if (MRF24J40_SpiFaultActive()) return AssociationFinish(MIWI_ASSOC_FAILED);
+    if (!association.received)
+    {
+        if (MiWi_TickGetDiff(MiWi_TickGet(), association.started) >= ONE_SECOND)
+            return AssociationFinish(MIWI_ASSOC_TIMEOUT);
+        return MIWI_ASSOC_BUSY;
+    }
+    if (association.denied) return AssociationFinish(MIWI_ASSOC_DENIED);
+    slot = findNextNetworkEntry();
+    if (slot >= CONNECTION_SIZE || !MiMAC_SetAltAddress(association.assigned.v, association.pan.v))
+        return AssociationFinish(MIWI_ASSOC_FAILED);
+
+    myParent = slot;
+    myPANID.Val = association.pan.Val;
+    myShortAddress.Val = association.assigned.Val;
+    ConnectionTable[slot].PANID.Val = myPANID.Val;
+    ConnectionTable[slot].AltAddress.Val = association.parent.Val;
+    memcpy(ConnectionTable[slot].Address, association.source, MY_ADDRESS_LENGTH);
+#if ADDITIONAL_NODE_ID_SIZE > 0
+    memcpy(ConnectionTable[slot].PeerInfo, association.peer, ADDITIONAL_NODE_ID_SIZE);
+#endif
+    ConnectionTable[slot].status.Val = 0xBF; /* Same family flags as legacy join. */
+#ifdef ENABLE_SECURITY
+    IncomingFrameCounter[slot].Val = 0;
+#endif
+    role = myShortAddress.v[0] ? ROLE_FFD_END_DEVICE : ROLE_COORDINATOR;
+    MiWiPROCapacityInfo.bits.Role = role;
+    MiWiPROStatus.bits.COMM_ROUTING_TABLE = ROUTING_TABLE_BROADCAST;
+    backgroundTaskTick = MiWi_TickGet();
+#if defined(ENABLE_TIME_SYNC) && !defined(ENABLE_SLEEP) && defined(ENABLE_INDIRECT_MESSAGE)
+    TimeSyncTick = backgroundTaskTick;
+#endif
+    MiWiPROStateMachine.bits.memberOfNetwork = 1;
+#ifdef ENABLE_NETWORK_FREEZER
+    nvmPutRole(&role);
+    nvmPutMyPANID(myPANID.v);
+    nvmPutMyShortAddress(myShortAddress.v);
+    nvmPutMyParent(&myParent);
+    nvmPutConnectionTableIndex(&ConnectionTable[slot], slot);
+#endif
+    return AssociationFinish(MIWI_ASSOC_JOINED);
+}
+
+#endif
+
     /*********************************************************************
      * Function:        void MiWiPROTasks( void )
      *
@@ -510,6 +694,20 @@
         if (!MiWiPROStateMachine.bits.RxHasUserData && MiMAC_ReceivedPacket())
         {
             
+#ifdef MIWI_PRO_ASYNC_TX
+            /* Unassociated commissioning owns the radio. Unrelated data
+             * and commands must not trigger forwarding or change the table. */
+            if (!MiWiPROStateMachine.bits.memberOfNetwork && !legacyJoining &&
+                (activeScan.status == MIWI_SCAN_BUSY || activeScan.status == MIWI_SCAN_DONE) &&
+                MACRxPacket.flags.bits.packetType != PACKET_TYPE_BEACON)
+            {
+                if (activeScan.associating && MACRxPacket.flags.bits.packetType == PACKET_TYPE_COMMAND &&
+                    MACRxPacket.PayloadLen && MACRxPacket.Payload[0] == MAC_COMMAND_ASSOCIATION_RESPONSE)
+                    AssociationResponse();
+                MiMAC_DiscardPacket();
+                return;
+            }
+#endif
             rxMessage.flags.Val = 0;
             rxMessage.flags.bits.broadcast = MACRxPacket.flags.bits.broadcast;
             rxMessage.flags.bits.secEn = MACRxPacket.flags.bits.secEn;
@@ -1879,6 +2077,25 @@ ASSIGN_COORDINATOR_SHORT_ADDRESS:
                             {
                                 MIWI_PRO_CAPACITY_INFO CapacityByte;
                                 CapacityByte.Val = MACRxPacket.Payload[rxIndex+1];
+#ifdef MIWI_PRO_ASYNC_TX
+                                if (activeScan.status == MIWI_SCAN_BUSY)
+                                {
+                                    /* Keep closed networks and repeated beacons from
+                                     * exhausting the bounded commissioning list. */
+                                    if (!MACRxPacket.altSourceAddress || CapacityByte.bits.ConnMode != ENABLE_ALL_CONN ||
+                                        CapacityByte.bits.Security != MiWiPROCapacityInfo.bits.Security ||
+                                        tempPANID.Val == 0xFFFF || tempShortAddress.v[0] ||
+                                        tempShortAddress.v[1] >= NUM_COORDINATOR ||
+                                        CapacityByte.bits.Role != (tempShortAddress.Val ? ROLE_COORDINATOR : ROLE_PAN_COORDINATOR))
+                                        break;
+                                    for (i = 0; i < ActiveScanResultIndex; ++i)
+                                        if (ActiveScanResults[i].Channel == currentChannel &&
+                                            ActiveScanResults[i].PANID.Val == tempPANID.Val &&
+                                            ActiveScanResults[i].Address[1] == tempShortAddress.v[1])
+                                            break;
+                                    if (i < ActiveScanResultIndex) break;
+                                }
+#endif
                                 if( (ActiveScanResultIndex < ACTIVE_SCAN_RESULT_SIZE) && (CapacityByte.bits.ConnMode <= ENABLE_PREV_CONN) )
                                 {
                                     
@@ -1928,7 +2145,8 @@ ASSIGN_COORDINATOR_SHORT_ADDRESS:
 #if defined(ENABLE_TIME_SYNC) && defined(ENABLE_SLEEP)
 HANDLE_COMMAND_PACKET:
 #endif
-                    //figure out which command packet it is
+                    if (!MACRxPacket.PayloadLen) break;
+                        //figure out which command packet it is
                     switch(MACRxPacket.Payload[0])
                     {
                         #ifdef NWK_ROLE_COORDINATOR
@@ -2175,6 +2393,13 @@ START_ASSOCIATION_RESPONSE:
                         #endif
                         
                         case MAC_COMMAND_ASSOCIATION_RESPONSE:
+#ifdef MIWI_PRO_ASYNC_TX
+                            if (!legacyJoining) break;
+                            if (MACRxPacket.PayloadLen < 4 + ADDITIONAL_NODE_ID_SIZE ||
+                                !MACRxPacket.flags.bits.sourcePrsnt || MACRxPacket.altSourceAddress ||
+                                !MACRxPacket.SourceAddress || MACRxPacket.SourcePANID.Val != myPANID.Val ||
+                                myParent >= CONNECTION_SIZE) break;
+#endif
                             {
                                 if(MACRxPacket.Payload[3] == ASSOCIATION_SUCCESSFUL)
                                 {
@@ -4867,6 +5092,8 @@ EndOfSearchLoop:
         MiWiPROStateMachine.Val = 0;
 #ifdef MIWI_PRO_ASYNC_TX
         activeScan.status = MIWI_SCAN_IDLE;
+        activeScan.associating = legacyJoining = FALSE;
+        association.status = MIWI_ASSOC_IDLE;
         directHead = directTail = directCount = directState = 0;
         macOldest = macCount = 0;
         macDrops = 0;
@@ -5249,7 +5476,7 @@ BOOL MiWiPRO_ScanStart(BYTE duration, DWORD channels)
     BYTE i;
     channels &= FULL_CHANNEL_MAP;
     if (!channels || duration < 1 || duration > 14 ||
-        activeScan.status == MIWI_SCAN_BUSY || MiWiPROStateMachine.bits.searchingForNetwork ||
+        activeScan.associating || activeScan.status == MIWI_SCAN_BUSY || MiWiPROStateMachine.bits.searchingForNetwork ||
         MiWiPROStateMachine.bits.memberOfNetwork || directCount || MRF24J40_SpiFaultActive())
         return FALSE;
 #if defined(ENABLE_INDIRECT_MESSAGE)
@@ -5399,7 +5626,7 @@ BYTE MiApp_SearchConnection(INPUT BYTE ScanDuration, INPUT DWORD ChannelMap)
     MIWI_TICK t1;
 //    MIWI_TICK t2;
 #ifdef MIWI_PRO_ASYNC_TX
-    if (activeScan.status == MIWI_SCAN_BUSY) return 0;
+    if (activeScan.associating || activeScan.status == MIWI_SCAN_BUSY) return 0;
     activeScan.status = MIWI_SCAN_IDLE;
 #endif
 
@@ -5732,7 +5959,11 @@ BYTE    MiApp_EstablishConnection(INPUT BYTE ActiveScanIndex, INPUT BYTE Mode)
     MIWI_TICK t1, t2;
 	BYTE bestNetworkIndex = 0xFF;
 	BYTE bestRSSI = -127;
-    
+#ifdef MIWI_PRO_ASYNC_TX
+    if (activeScan.associating || activeScan.status == MIWI_SCAN_BUSY) return 0xFF;
+    activeScan.status = MIWI_SCAN_IDLE;
+#endif
+
     if( Mode == CONN_MODE_INDIRECT )
     {
         #if defined(ENABLE_SLEEP)
@@ -5866,7 +6097,10 @@ BYTE    MiApp_EstablishConnection(INPUT BYTE ActiveScanIndex, INPUT BYTE Mode)
         #endif
         
         t1 = MiWi_TickGet();
-        while(ConnectionTable[myParent].status.bits.FinishJoin == 0 )
+#ifdef MIWI_PRO_ASYNC_TX
+        legacyJoining = TRUE;
+#endif
+        while(myParent < CONNECTION_SIZE && !ConnectionTable[myParent].status.bits.FinishJoin)
         {
             if( MiApp_MessageAvailable())
             {
@@ -5876,10 +6110,15 @@ BYTE    MiApp_EstablishConnection(INPUT BYTE ActiveScanIndex, INPUT BYTE Mode)
             t2 = MiWi_TickGet();
             if( MiWi_TickGetDiff(t2, t1) > ONE_SECOND )
             {
-                return 0xFF;
+                break;
             }
         }
-        
+#ifdef MIWI_PRO_ASYNC_TX
+        legacyJoining = FALSE;
+#endif
+        if (myParent >= CONNECTION_SIZE || !ConnectionTable[myParent].status.bits.FinishJoin)
+            return 0xFF;
+
         #if defined(ENABLE_TIME_SYNC) && !defined(ENABLE_SLEEP) && defined(ENABLE_INDIRECT_MESSAGE)
             TimeSyncTick = MiWi_TickGet();
         #endif
