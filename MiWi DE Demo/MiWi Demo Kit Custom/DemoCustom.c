@@ -212,6 +212,7 @@ void APP_RX_DiagnosticsTask(void)
         DWORD pktHandled, pktRejected, pktIgnored, pktReplyFailed;
         BYTE tempActive;
         APP_REPORT_STATS reports;
+        APP_REPORT_DIAGNOSTICS diag;
 #endif
 #ifdef MIWI_PRO_ASYNC_TX
         if (!MRF24J40_SpiFaultActive())
@@ -309,7 +310,18 @@ void APP_RX_DiagnosticsTask(void)
                 sprintf(rxReport + strlen(rxReport),
                     "[REPORT] sent=%lu fail=%lu consecutive=%u recovered=%lu\r\n",
                     (unsigned long)reports.sent, (unsigned long)reports.failed,
-                    (unsigned int)reports.consecutive, (unsigned long)reports.recovered);
+                    (unsigned int)reports.failedStreak, (unsigned long)reports.recovered);
+                APP_ReportGetDiagnostics(&diag);
+                sprintf(rxReport + strlen(rxReport),
+                    "[PARENT] streak=%u netInvalid=%lu peerInvalid=%lu noRoute=%lu invalidated=%lu dup=%lu parentMiss=%lu relayMiss=%lu busy=%lu spi=%lu macTO=%lu ackTO=%lu unknown=%lu hwRetry=%lu deferred=%lu\r\n",
+                    (unsigned int)reports.consecutive,
+                    (unsigned long)diag.invalidNetwork, (unsigned long)diag.invalidParent,
+                    (unsigned long)diag.noRoute, (unsigned long)diag.routeInvalidated,
+                    (unsigned long)diag.duplicate, (unsigned long)diag.parentNoAck,
+                    (unsigned long)diag.otherHopNoAck, (unsigned long)diag.channelBusy,
+                    (unsigned long)diag.spiFault, (unsigned long)diag.macTimeout,
+                    (unsigned long)diag.networkAckTimeout, (unsigned long)diag.unknown,
+                    (unsigned long)diag.hardwareRetries, (unsigned long)diag.spiDeferred);
                 rxReportPos = 0;
             }
 #endif
@@ -343,7 +355,7 @@ void main(void)
     BOOL nodeInfoShown = FALSE;
 #if defined(__PIC32MX__) && defined(MRF24J40)
     APP_REPORT_STATS reports;
-    BOOL parentDown = FALSE;
+    BYTE reportWarning = 0;
 #endif
     BOOL res;
 	BOOL useStoredNetwork = FALSE;
@@ -445,11 +457,14 @@ void main(void)
 #if defined(__PIC32MX__) && defined(MRF24J40)
         if (networkJoined && state != APP_STATE_TEMP_DEMO)
         {
+            BYTE warning;
             APP_ReportTask();
             APP_ReportGetStats(&reports);
-            if (parentDown != (reports.consecutive >= APP_PARENT_LIMIT))
+            warning = reports.consecutive >= APP_PARENT_LIMIT ? 2u :
+                      (reports.failedStreak >= APP_PARENT_LIMIT ? 1u : 0u);
+            if (reportWarning != warning)
             {
-                parentDown = (reports.consecutive >= APP_PARENT_LIMIT);
+                reportWarning = warning;
                 nodeInfoShown = FALSE;
             }
         }
@@ -491,7 +506,7 @@ void main(void)
 				if(useStoredNetwork) {
 #if defined(__PIC32MX__) && defined(MRF24J40)
                     APP_ReportReset();
-                    parentDown = FALSE;
+                    reportWarning = 0;
 #endif
 					LCDDisplay((char *)"Network Restored!", 0, 0);
 //                    if(security == 1) {
@@ -519,7 +534,7 @@ void main(void)
 				{
 #if defined(__PIC32MX__) && defined(MRF24J40)
                     APP_ReportReset();
-                    parentDown = FALSE;
+                    reportWarning = 0;
 #endif
 					networkJoined = TRUE;
 					connectionWait = MiWi_TickGet();
@@ -635,8 +650,10 @@ void main(void)
 				if (!nodeInfoShown)
                 {
 #if defined(__PIC32MX__) && defined(MRF24J40)
-                    if (parentDown)
-                        LCDDisplay((char *)"Parent missing  SW2: Rejoin     ", 0, 0);
+                    if (reportWarning == 2u)
+                        LCDDisplay((char *)"Parent ACK lost SW2: Rejoin     ", 0, 0);
+                    else if (reportWarning)
+                        LCDDisplay((char *)"Reports failing SW2: Rejoin     ", 0, 0);
                     else
 #endif
                         App_ShowNodeInfo();
@@ -644,7 +661,7 @@ void main(void)
                 }
                 sw = ButtonPressed();
 #if defined(__PIC32MX__) && defined(MRF24J40)
-                if (parentDown && sw == SW2)
+                if (reportWarning && sw == SW2)
                 {
                     /* Explicit user choice. Discard old-network application frames. */
                     networkJoined = FALSE;

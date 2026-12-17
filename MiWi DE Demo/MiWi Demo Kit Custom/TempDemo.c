@@ -42,6 +42,7 @@
 ********************************************************************/
 
 #include "TempDemo.h"
+#include <string.h>
 #include "Compiler.h"
 #include "GenericTypeDefs.h"
 #include "definitions.h"
@@ -478,19 +479,23 @@ APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BY
 #if defined(__PIC32MX__) && defined(MRF24J40)
 /* BEGIN APP_REPORT */
 static APP_REPORT_STATS reportStats;
+static APP_REPORT_DIAGNOSTICS reportDiag;
 static BYTE ageIndex;
 #ifdef MIWI_PRO_ASYNC_TX
 extern BYTE myParent;
 static MIWI_TICK lastReport;
 static DWORD reportDelay;
+static BOOL reportDeferred;
+static WORD streakParent, streakPan;
 #endif
 
 void APP_ReportReset(void)
 {
     ageIndex = 0;
-    reportStats.sent = reportStats.failed = reportStats.recovered = 0;
-    reportStats.consecutive = 0;
+    memset(&reportStats, 0, sizeof(reportStats));
+    memset(&reportDiag, 0, sizeof(reportDiag));
 #ifdef MIWI_PRO_ASYNC_TX
+    reportDeferred = FALSE;
     lastReport = MiWi_TickGet();
     /* Spread the first transmissions of nodes joining together. */
     reportDelay = ONE_SECOND + ((myShortAddress.v[0] ^ myShortAddress.v[1]) % 32UL) *
@@ -504,21 +509,89 @@ void APP_ReportGetStats(APP_REPORT_STATS *out)
         *out = reportStats;
 }
 
+void APP_ReportGetDiagnostics(APP_REPORT_DIAGNOSTICS *out)
+{
+    if (out != NULL)
+        *out = reportDiag;
+}
+
 #ifdef MIWI_PRO_ASYNC_TX
+/* A failed attempt through a relay is evidence about that relay only.
+ * A direct MAC ACK breaks the miss streak even if the network ACK expires. */
+static void CountReportResult(const MIWI_SYNC_TX_INFO *info, BOOL sent)
+{
+    if (info->macAttempted)
+        reportDiag.hardwareRetries += info->retryCount;
+    if (sent || (info->macAttempted && info->nextHop == info->destination &&
+                 info->macResult == MRF_MAC_SUCCESS))
+        reportStats.consecutive = 0;
+    if (sent) return;
+
+    switch (info->networkResult)
+    {
+        case MIWI_NET_INVALID_PEER: ++reportDiag.invalidParent; break;
+        case MIWI_NET_NO_ROUTE: ++reportDiag.noRoute; break;
+        case MIWI_NET_ROUTE_INVALIDATED: ++reportDiag.routeInvalidated; break;
+        case MIWI_NET_DUPLICATE: ++reportDiag.duplicate; break;
+        case MIWI_NET_ACK_TIMEOUT: ++reportDiag.networkAckTimeout; break;
+        case MIWI_NET_MAC_FAILED:
+            switch (info->macResult)
+            {
+                case MRF_MAC_CHANNEL_BUSY: ++reportDiag.channelBusy; break;
+                case MRF_MAC_SPI_FAULT: ++reportDiag.spiFault; break;
+                case MRF_MAC_TIMEOUT: ++reportDiag.macTimeout; break;
+                case MRF_MAC_NO_ACK_LIKELY:
+                    if (!info->macAttempted)
+                        ++reportDiag.unknown;
+                    else if (info->nextHop != info->destination)
+                        ++reportDiag.otherHopNoAck;
+                    else
+                    {
+                        ++reportDiag.parentNoAck;
+                        if (reportStats.consecutive < APP_PARENT_LIMIT)
+                            ++reportStats.consecutive;
+                    }
+                    break;
+                default: ++reportDiag.unknown; break;
+            }
+            break;
+        default: ++reportDiag.unknown; break;
+    }
+}
+
 static BOOL ReportToParent(void)
 {
     BYTE peer = myParent;
     BYTE data[TEMP_PKT_LENGTH];
     WORD sample;
     DWORD stamp;
-    if (!MiWiPROStateMachine.bits.memberOfNetwork || peer >= CONNECTION_SIZE ||
+    MIWI_SYNC_TX_INFO info;
+    BYTE i;
+    BOOL sent;
+    if (!MiWiPROStateMachine.bits.memberOfNetwork)
+    {
+        ++reportDiag.invalidNetwork;
+        reportStats.consecutive = 0;
+        return FALSE;
+    }
+    if (peer >= CONNECTION_SIZE ||
         !ConnectionTable[peer].status.bits.isValid ||
         !ConnectionTable[peer].status.bits.shortAddressValid ||
         ConnectionTable[peer].PANID.Val != myPANID.Val ||
         ConnectionTable[peer].AltAddress.Val == myShortAddress.Val ||
         ConnectionTable[peer].AltAddress.v[0] != 0 ||
         ConnectionTable[peer].AltAddress.v[1] >= NUM_COORDINATOR)
+    {
+        ++reportDiag.invalidParent;
+        reportStats.consecutive = 0;
         return FALSE;
+    }
+    if (streakParent != ConnectionTable[peer].AltAddress.Val || streakPan != myPANID.Val)
+    {
+        reportStats.consecutive = 0;
+        streakParent = ConnectionTable[peer].AltAddress.Val;
+        streakPan = myPANID.Val;
+    }
 
     sample = (WORD)ReadTempSensor_WirelessEvalBoard() * 10u;
     stamp = RTCC_GetTimestamp();
@@ -532,7 +605,13 @@ static BOOL ReportToParent(void)
     data[7] = data[8] = 0; /* No battery input on the eval board. */
     data[9] = myShortAddress.v[1];
     data[10] = myShortAddress.v[0];
-    return APP_SendPacket(peer, security, data, sizeof(data));
+    /* APP_ReportTask excludes the PAN. Preserve the synchronous payload. */
+    MiApp_FlushTx();
+    for (i = 0; i < sizeof(data); ++i)
+        MiApp_WriteData(data[i]);
+    sent = MiApp_UnicastConnectionEx(peer, security, &info);
+    CountReportResult(&info, sent);
+    return sent;
 }
 #endif
 
@@ -551,25 +630,31 @@ void APP_ReportTask(void)
 #ifdef MIWI_PRO_ASYNC_TX
     /* The PAN remains a receiver. No synchronous PAN sends or scans. */
     if (role == ROLE_PAN_COORDINATOR || myShortAddress.Val == 0 ||
-        MiWi_TickGetDiff(now, lastReport) < reportDelay ||
-        MRF24J40_SpiFaultActive())
+        MiWi_TickGetDiff(now, lastReport) < reportDelay)
         return;
+    if (MRF24J40_SpiFaultActive())
+    {
+        if (!reportDeferred) ++reportDiag.spiDeferred;
+        reportDeferred = TRUE;
+        return;
+    }
+    reportDeferred = FALSE;
     if (ReportToParent())
     {
         ++reportStats.sent;
-        if (reportStats.consecutive >= APP_PARENT_LIMIT)
+        if (reportStats.failedStreak >= APP_PARENT_LIMIT)
             ++reportStats.recovered;
-        reportStats.consecutive = 0;
+        reportStats.failedStreak = 0;
     }
     else
     {
         ++reportStats.failed;
-        if (reportStats.consecutive < APP_PARENT_LIMIT)
-            ++reportStats.consecutive;
+        if (reportStats.failedStreak < APP_PARENT_LIMIT)
+            ++reportStats.failedStreak;
     }
     lastReport = MiWi_TickGet();
     reportDelay = APP_REPORT_SECONDS * ONE_SECOND;
-    if (reportStats.consecutive >= APP_PARENT_LIMIT)
+    if (reportStats.failedStreak >= APP_PARENT_LIMIT)
         reportDelay *= 2UL;
 #endif
 }

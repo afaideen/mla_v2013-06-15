@@ -15,6 +15,10 @@ types = header[header.index("#define TEMP_PKT_LENGTH"):header.index("#if defined
 types += header[header.index("#define APP_REPORT_SECONDS"):header.index("/* Foreground application RX FIFO")]
 decoder = source[source.index("/* Foreground-owned samples"):source.index("BOOL Run_Demo;")]
 task = source[source.index("/* BEGIN APP_REPORT */"):source.index("/* END APP_REPORT */")]
+stack = (root / "WirelessProtocols/MiWiPRO/MiWiPRO.h").read_text()
+radio = (root / "Transceivers/MRF24J40/MRF24J40.h").read_text()
+types += stack[stack.index("typedef enum", stack.index("#define MIWI_PRO_ASYNC_TX")):stack.index("} MIWI_SYNC_TX_INFO;")+len("} MIWI_SYNC_TX_INFO;")]
+types += radio[radio.rindex("typedef enum", 0, radio.index("} MRF_MAC_RESULT;")):radio.index("} MRF_MAC_RESULT;")+len("} MRF_MAC_RESULT;")]
 mock = r'''
 #define MIWI_PRO_ASYNC_TX
 #define ROLE_PAN_COORDINATOR 2
@@ -27,10 +31,23 @@ static DWORD MiWi_TickGetDiff(MIWI_TICK a, MIWI_TICK b) {return a.Val-b.Val;}
 static BOOL MRF24J40_SpiFaultActive(void) {return fault;}
 static BYTE ReadTempSensor_WirelessEvalBoard(void) {return 27;}
 static DWORD RTCC_GetTimestamp(void) {return 0x12345678UL;}
-static BOOL APP_SendPacket(BYTE peer, BOOL secure, const BYTE *p, BYTE length)
+static BYTE payload[11], length;
+static BYTE cause=MRF_MAC_NO_ACK_LIKELY;
+static MIWI_NETWORK_RESULT outcome=MIWI_NET_MAC_FAILED;
+static WORD relay;
+static void MiApp_FlushTx(void) {length=0;}
+static void MiApp_WriteData(BYTE value) {assert(length<11);payload[length++]=value;}
+static BOOL MiApp_UnicastConnectionEx(BYTE peer, BOOL secure, MIWI_SYNC_TX_INFO *info)
 {
     BYTE expected[11]={3,0x12,0x34,0x56,0x78,1,14,0,0,0,2};
-    assert(peer==2 && secure && length==11 && !memcmp(p,expected,11));
+    assert(peer==2 && secure && length==11 && !memcmp(payload,expected,11));
+    memset(info,0,sizeof(*info));
+    info->destination=ConnectionTable[peer].AltAddress.Val;
+    info->nextHop=relay ? relay : info->destination;
+    info->networkResult=success ? MIWI_NET_ACKED : outcome;
+    info->macAttempted=success || outcome==MIWI_NET_MAC_FAILED || outcome==MIWI_NET_ACK_TIMEOUT;
+    info->macResult=success || outcome==MIWI_NET_ACK_TIMEOUT ? MRF_MAC_SUCCESS : cause;
+    info->retryCount=info->macResult==MRF_MAC_NO_ACK_LIKELY ? 3 : 0;
     ++calls;
     return success;
 }
@@ -41,6 +58,7 @@ int main(void)
     BYTE i, active, addr[2]={0,0}, p[11]={3};
     RECEIVED_MESSAGE m;
     APP_REPORT_STATS stats;
+    APP_REPORT_DIAGNOSTICS diag;
     APP_TEMP_RECORD sample;
     DWORD ok,bad;
     memset(&m,0,sizeof m);
@@ -78,10 +96,13 @@ int main(void)
     ticks=0xffffff00UL;APP_ReportReset();
     ticks+=1499;APP_ReportTask();assert(!calls);
     ++ticks;fault=1;APP_ReportTask();assert(!calls);
+    APP_ReportTask();APP_ReportGetDiagnostics(&diag);assert(diag.spiDeferred==1);
     fault=0;APP_ReportTask();assert(calls==1);
     ticks+=10000;APP_ReportTask();
     ticks+=10000;APP_ReportTask();APP_ReportGetStats(&stats);
     assert(stats.consecutive==3 && stats.failed==3 && calls==3);
+    APP_ReportGetDiagnostics(&diag);
+    assert(diag.parentNoAck==3 && diag.hardwareRetries==9 && stats.failedStreak==3);
     success=1;ticks+=19999;APP_ReportTask();assert(calls==3);
     ++ticks;APP_ReportTask();APP_ReportGetStats(&stats);
     assert(stats.sent==1 && stats.recovered==1 && !stats.consecutive);
@@ -90,7 +111,33 @@ int main(void)
     ticks+=10000;APP_ReportTask();assert(calls==4);
     ConnectionTable[2].PANID.Val=42;MiWiPROStateMachine.bits.memberOfNetwork=0;
     ticks+=10000;APP_ReportTask();assert(calls==4);
+    APP_ReportGetDiagnostics(&diag);
+    assert(diag.invalidNetwork==1 && diag.invalidParent==2);
+    MiWiPROStateMachine.bits.memberOfNetwork=1;success=0;
+    APP_ReportReset();
+    cause=MRF_MAC_CHANNEL_BUSY;ticks+=20000;APP_ReportTask();
+    cause=MRF_MAC_SPI_FAULT;ticks+=20000;APP_ReportTask();
+    cause=MRF_MAC_TIMEOUT;ticks+=20000;APP_ReportTask();
+    APP_ReportGetStats(&stats);
+    assert(stats.failedStreak==3 && !stats.consecutive);
+    cause=MRF_MAC_NO_ACK_LIKELY;relay=0x100;ticks+=20000;APP_ReportTask();
+    relay=0;ticks+=20000;APP_ReportTask();
+    outcome=MIWI_NET_NO_ROUTE;ticks+=20000;APP_ReportTask();
+    outcome=MIWI_NET_ROUTE_INVALIDATED;ticks+=20000;APP_ReportTask();
+    outcome=MIWI_NET_DUPLICATE;ticks+=20000;APP_ReportTask();
+    APP_ReportGetStats(&stats);
+    assert(stats.consecutive==1 && stats.failed==8);
+    outcome=MIWI_NET_ACK_TIMEOUT;ticks+=20000;APP_ReportTask();
+    APP_ReportGetStats(&stats);APP_ReportGetDiagnostics(&diag);
+    assert(!stats.consecutive && stats.failed==9 && diag.networkAckTimeout==1);
+    assert(diag.channelBusy==1 && diag.spiFault==1 && diag.macTimeout==1);
+    assert(diag.noRoute==1 && diag.routeInvalidated==1 && diag.duplicate==1);
+    assert(diag.parentNoAck==1 && diag.otherHopNoAck==1 && diag.hardwareRetries==6);
+    outcome=MIWI_NET_MAC_FAILED;ticks+=20000;APP_ReportTask();
+    ConnectionTable[2].AltAddress.Val=0x200;ticks+=20000;APP_ReportTask();
+    APP_ReportGetStats(&stats);assert(stats.consecutive==1);
     APP_ReportReset();APP_ReportGetStats(&stats);
+    APP_ReportGetDiagnostics(&diag);assert(!diag.parentNoAck && !diag.hardwareRetries);
     assert(!stats.consecutive && !stats.sent && !stats.failed);
     printf("PASS: %d slots, aging, reuse, rollover, parent failure and recovery\n",CONNECTION_SIZE);
     return 0;
@@ -104,3 +151,15 @@ with tempfile.TemporaryDirectory() as tmp:
                         "-Wall", "-Wextra", "-Werror", f"-DCONNECTION_SIZE={size}",
                         str(c), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
+
+# The console concatenates these lines into one fixed PIC32 buffer.
+demo = (root / "DemoCustom.c").read_text(encoding="utf-8")
+capacity = int(re.search(r"char rxReport\[(\d+)\]", demo).group(1))
+start = demo.index("sprintf(rxReport")
+block = demo[start:demo.index("rxReportPos = 0;", start)]
+formats = re.findall(r'"(\[.*?\\n)"', block)
+assert len(formats) == block.count("sprintf(") and "[PARENT]" in formats[-1]
+# Ten digits bound both unsigned int and unsigned long on this target.
+bound = sum(len(re.sub(r"%l?u", "9" * 10, line)) for line in formats) + 1
+assert bound <= capacity, (bound, capacity)
+print("PASS: console report fits at maximum counter widths")

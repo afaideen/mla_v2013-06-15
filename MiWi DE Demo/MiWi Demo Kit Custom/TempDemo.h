@@ -117,8 +117,18 @@ void APP_TempGetStats(DWORD *accepted, DWORD *rejected, BYTE *active);
 typedef struct
 {
     DWORD sent, failed, recovered;
-    BYTE consecutive;
+    BYTE consecutive; /* Saturated streak of likely missing direct parent ACKs. */
+    BYTE failedStreak; /* All report failures, for backoff and manual SW2. */
 } APP_REPORT_STATS;
+
+/* Foreground totals since APP_ReportReset. SPI deferrals are not attempts. */
+typedef struct
+{
+    DWORD invalidNetwork, invalidParent, noRoute, routeInvalidated, duplicate;
+    DWORD parentNoAck, otherHopNoAck, channelBusy, spiFault, macTimeout;
+    DWORD networkAckTimeout, unknown, hardwareRetries, spiDeferred;
+} APP_REPORT_DIAGNOSTICS;
+void APP_ReportGetDiagnostics(APP_REPORT_DIAGNOSTICS *out);
 void APP_ReportReset(void);
 void APP_ReportTask(void);
 void APP_ReportGetStats(APP_REPORT_STATS *out);
