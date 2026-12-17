@@ -86,6 +86,8 @@ typedef enum
     APP_PACKET_EVENT_RANGE
 } APP_PACKET_EVENT;
 APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BYTE *rangeRssi);
+BOOL APP_PanNonblocking(void);
+BOOL APP_SendPacket(BYTE peer, BOOL secure, const BYTE *payload, BYTE length);
 void APP_PacketResetStats(void);
 void APP_PacketGetStats(DWORD *handled, DWORD *rejected, DWORD *ignored, DWORD *replyFailed);
 

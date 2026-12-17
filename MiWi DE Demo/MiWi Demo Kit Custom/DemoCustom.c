@@ -87,7 +87,7 @@ static void App_ShowSplash(unsigned int delay);
 static void App_ChannelSelect(void);
 static BOOL App_SetChannel(BYTE channel);
 static BOOL App_NetworkSetup(void);
-static void App_WaitForConnection(void);
+/* Connection settle is a timed main-loop state. */
 static void App_ShowNodeInfo(void);
 static void ShowMenuText(MENU_OPTION menuIndex);
 void FactoryResetEEPROM(void);
@@ -319,7 +319,8 @@ void main(void)
 	APP_STATE state = APP_STATE_INIT;
     BYTE sw, i;
     MIWI_TICK now, t1_rtcc;
-    MIWI_TICK t_rtcc = {0};
+    MIWI_TICK t_rtcc = {0}, connectionWait = {0};
+    BOOL nodeInfoShown = FALSE;
     BOOL res;
 	BOOL useStoredNetwork = FALSE;
     
@@ -403,8 +404,10 @@ void main(void)
         }
 #endif
 
-        if (networkJoined)
-            (void)APP_PacketDispatchTask(APP_PACKET_NORMAL, 0, NULL);
+        if (networkJoined && state != APP_STATE_TEMP_DEMO)
+            (void)APP_PacketDispatchTask(
+                (state == APP_STATE_NODE_INFO || state == APP_STATE_WAIT_FOR_CONNECTION) ?
+                    APP_PACKET_QUIET : APP_PACKET_NORMAL, 0, NULL);
         switch (state)
 		{
 			case APP_STATE_INIT:
@@ -431,10 +434,11 @@ void main(void)
                 APP_PacketResetStats();
                 MiApp_ProtocolInit(useStoredNetwork);    
 				if(useStoredNetwork) {
-					LCDDisplay((char *)"Network Restored!", 0, 400);
+					LCDDisplay((char *)"Network Restored!", 0, 0);
 //                    if(security == 1) {
 //                        state = APP_STATE_CHANNEL_SELECT;
 //                    } else {
+                    networkJoined = TRUE;
                     state = APP_STATE_MENU;
 //                    }   
 				} else {
@@ -454,6 +458,8 @@ void main(void)
 				networkJoined = FALSE;
 				if (App_NetworkSetup())
 				{
+					networkJoined = TRUE;
+					connectionWait = MiWi_TickGet();
 					state = APP_STATE_WAIT_FOR_CONNECTION;
 				}
 				else
@@ -461,8 +467,8 @@ void main(void)
 				break;
 
 			case APP_STATE_WAIT_FOR_CONNECTION:
-				App_WaitForConnection();
-				state = APP_STATE_MENU;
+                if (DelayMsAsyn(&connectionWait, 2000))
+                    state = APP_STATE_MENU;
 				break;
 
 			case APP_STATE_MENU:
@@ -483,7 +489,7 @@ void main(void)
                         RTCC_ReadTimeDate(&time);
                         sec = BCDtoDEC(time.f.sec);
 
-                        LCDErase();
+                        memset(LCDText, ' ', 32);
                         sprintf((char*)LCDText, (const far rom char *)"Time: %02u:%02u:%02u",
                             BCDtoDEC(time.f.hour),
                             BCDtoDEC(time.f.min),
@@ -513,7 +519,7 @@ void main(void)
                     {
 //                        case MENU_RANGE_DEMO: state = APP_STATE_RANGE_DEMO; break;
                         case MENU_TEMP_DEMO:  state = APP_STATE_TEMP_DEMO; break;
-                        case MENU_NODE_INFO:  state = APP_STATE_NODE_INFO; break;
+                        case MENU_NODE_INFO:  nodeInfoShown = FALSE; state = APP_STATE_NODE_INFO; break;
                         default:              state = APP_STATE_EXIT; break;
                     }
                 } 
@@ -548,12 +554,21 @@ void main(void)
 
 			case APP_STATE_TEMP_DEMO:
 				TempDemo();
-				state = APP_STATE_MENU;
+                lastView = 0xFF;
+                state = APP_STATE_MENU;
 				break;
 
 			case APP_STATE_NODE_INFO:
-				App_ShowNodeInfo();
-				state = APP_STATE_MENU;
+				if (!nodeInfoShown)
+                {
+                    App_ShowNodeInfo();
+                    nodeInfoShown = TRUE;
+                }
+                if (ButtonPressed() != 0)
+                {
+                    lastView = 0xFF;
+                    state = APP_STATE_MENU;
+                }
 				break;
 
 			default:
@@ -620,7 +635,9 @@ static void App_ChannelSelect(void)
 			sprintf((char *)&(LCDText[16]), (const far rom char *)"SW2: Chnge Chnl");
 			LCDUpdate();
 		}
-		DelayMs(80); // debounce, optional
+#if !defined(__PIC32MX__)
+		DelayMs(80); // legacy debounce
+#endif
 	}
 
 	App_SetChannel(myChannel);
@@ -666,23 +683,18 @@ create_or_join:
             sprintf((char *)LCDText, (const far rom char *)"Creating Network");
             LCDUpdate();
 //            MiApp_ProtocolInit(FALSE);
-            MiApp_StartConnection(START_CONN_DIRECT, 0, 0);
-            LCDErase();
-            sprintf((char *)LCDText, (const far rom char *)"Created Network ");
-            sprintf((char *)&(LCDText[16]), (const far rom char *)"Successfully    ");
-            LCDUpdate();
-            DelayMs(500);
-            
-            LCDErase();
+            if (!MiApp_StartConnection(START_CONN_DIRECT, 0, 0))
+            {
+                LCDDisplay((char *)"Create Failed!", 0, 250);
+                goto create_or_join;
+            }
+            memset(LCDText, ' ', 32);
             sprintf((char *)LCDText, (const far rom char *)"PANID:%02x%02x Ch:%02d", myPANID.v[1], myPANID.v[0], myChannel);
             sprintf((char *)&(LCDText[16]), (const far rom char *)"Address: %02x%02x", myShortAddress.v[1], myShortAddress.v[0]);
             LCDUpdate();
             
-            // Wait for client connection
-            while (!ConnectionTable[0].status.bits.isValid) {
-                if (MiApp_MessageAvailable())
-                    MiApp_DiscardMessage();
-            }
+            /* A PAN is operational even with zero children. The main
+             * dispatcher owns all subsequent connection/application traffic. */
             networkJoined = TRUE;
         }
         else if (sw == SW2)
@@ -858,22 +870,7 @@ BOOL DelayMsAsyn(MIWI_TICK* tick1, unsigned long delayMs)
 
     return FALSE;
 }
-// 4. Wait for client/peer connection if needed (optional for PAN coordinator)
-static void App_WaitForConnection(void)
-{
-//    uint8_t sec;
-//    uint8_t lastSec = 0xFF;
-//    uint32_t timestamp;
-//    rtccTimeDate time;
-    
-    MIWI_TICK t1 = MiWi_TickGet();  
-    // For PAN coordinator, usually no action needed here
-//    DelayMs(500);
-    while(!DelayMsAsyn(&t1, 2000))
-    {        
-        (void)APP_PacketDispatchTask(APP_PACKET_QUIET, 0, NULL);
-    }
-}
+// 4. Menu display
 static void ShowMenuText(MENU_OPTION menuIndex)
 {
 	char line1[17] = {0};
@@ -882,7 +879,7 @@ static void ShowMenuText(MENU_OPTION menuIndex)
 	sprintf(line1, (const far rom char *)"%.16s", menuText[menuIndex]);
 	sprintf(line2, (const far rom char *)"%.16s", menuText[menuIndex] + 16);
 
-	LCDErase();
+	memset(LCDText, ' ', 32);
 	sprintf((char *)LCDText, (const far rom char *)"%s", line1);
 	sprintf((char *)&LCDText[16], (const far rom char *)"%s", line2);
 	LCDUpdate();
@@ -892,13 +889,10 @@ static void ShowMenuText(MENU_OPTION menuIndex)
 // 6. Node Info / Identify Mode handler
 static void App_ShowNodeInfo(void)
 {
-    LCDErase();
+    memset(LCDText, ' ', 32);
     sprintf((char *)LCDText, (const far rom char *)"PANID:%02x%02x Ch:%02d", myPANID.v[1], myPANID.v[0], myChannel);
     sprintf((char *)&(LCDText[16]), (const far rom char *)"Address: %02x%02x", myShortAddress.v[1], myShortAddress.v[0]);
     LCDUpdate();
-	// Wait for SW1 or SW2 to exit (user control, not timer)
-	while(ButtonPressed() == 0)
-        (void)APP_PacketDispatchTask(APP_PACKET_QUIET, 0, NULL);
 }
 
 #include "NVM.h"

@@ -414,51 +414,38 @@ void init_atod(void)
  *
  * Note:            
  ********************************************************************/
+/* Debounce both edges without waiting for a held button to be released. */
+static BOOL ButtonReleaseEvent(BOOL pressed, BOOL *held, BOOL *stable,
+                               MIWI_TICK *changed, MIWI_TICK now)
+{
+    if (pressed != *held)
+    {
+        *held = pressed;
+        *changed = now;
+    }
+    if (*stable != *held &&
+        MiWi_TickGetDiff(now, *changed) > DEBOUNCE_TIME)
+    {
+        *stable = *held;
+        return !*stable;
+    }
+    return FALSE;
+}
+
 BYTE ButtonPressed(void)
 {
-    BYTE result = SWITCH_NOT_PRESSED;
-    MIWI_TICK tickDifference, t;
-
-
-    if (SW1_PORT == 0)
-    {
-        switch0PressTime = MiWi_TickGet();
-        if(SW1_PORT == 0)
-        {
-            while(SW1_PORT == 0);
-             //get the current time
-            t = MiWi_TickGet();
-
-             //if the button has been pressed long enough
-            tickDifference.Val = MiWi_TickGetDiff(t,switch0PressTime);
-            if(tickDifference.Val > DEBOUNCE_TIME)
-                result = SWITCH0_PRESSED;
-        }    
-        else
-            result = SWITCH_NOT_PRESSED;
-    }
-    
-    if (SW2_PORT == 0)
-    {
-        switch1PressTime = MiWi_TickGet();
-        if(SW2_PORT == 0)
-        {
-            while(SW2_PORT == 0);
-             //get the current time
-            t = MiWi_TickGet();
-
-             //if the button has been pressed long enough
-            tickDifference.Val = MiWi_TickGetDiff(t,switch1PressTime);
-            if(tickDifference.Val > DEBOUNCE_TIME)
-                result = SWITCH1_PRESSED;
-        }    
-        else
-            result = SWITCH_NOT_PRESSED;
-    }
-    
-    return result;
+    static BOOL held1, held2, stable1, stable2;
+    static MIWI_TICK changed1, changed2;
+    MIWI_TICK now = MiWi_TickGet();
+    BOOL event1, event2;
+    event1 = ButtonReleaseEvent(SW1_PORT == 0, &held1, &stable1, &changed1, now);
+    event2 = ButtonReleaseEvent(SW2_PORT == 0, &held2, &stable2, &changed2, now);
+    if (event2)
+        return SWITCH1_PRESSED;
+    if (event1)
+        return SWITCH0_PRESSED;
+    return SWITCH_NOT_PRESSED;
 }
-  
 
 void UserInterruptHandler(void)
 {

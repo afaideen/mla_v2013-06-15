@@ -104,7 +104,9 @@ extern BYTE Rejoin;
 **********************************************************************/                                
 void RangeDemo(void)
 {
-    unsigned char msg[] = "MiWi Rocks!";
+    BYTE rangePacket[] = { RANGE_PKT, 'M', 'i', 'W', 'i', ' ', 'R', 'o', 'c', 'k', 's', '!' };
+    BYTE exitPacket[] = { EXIT_PKT, 0xFF };
+    BOOL exitPending = FALSE;
     BOOL Run_Demo = TRUE;
     BOOL End_Demo = TRUE;
 //    BOOL Tx_Packet = TRUE;
@@ -123,7 +125,7 @@ void RangeDemo(void)
     // Display Range Demo Splash Screen
     /*******************************************************************/	
     LCDBacklightON();
-    LCDDisplay((char *)"   Microchip       Range Demo  ", 0, TRUE);
+    LCDDisplay((char *)"   Microchip       Range Demo  ", 0, 0);
     LCDBacklightOFF();
         
 	/*******************************************************************/
@@ -131,88 +133,47 @@ void RangeDemo(void)
     /*******************************************************************/	
 	tick1 = MiWi_TickGet();
     
-    while(Run_Demo)
-    {	
-        
-	    // Send a Message
-	    switch_val = ButtonPressed();
-		if(switch_val == SW2)
-    	{
-//        	LCDErase();
-        	{	
-            	LCDDisplay((char *)"Checking Signal Strength...", 0, TRUE);
-            		
-        	    MiApp_FlushTx();
-        	    
-        	    MiApp_WriteData(RANGE_PKT);                
-                MiApp_WriteStringRAM(msg);
-//                MiApp_WriteData(0x4D);
-//        	    MiApp_WriteData(0x69);
-//        	    MiApp_WriteData(0x57);
-//        	    MiApp_WriteData(0x69);
-//        	    MiApp_WriteData(0x20);
-//        	    MiApp_WriteData(0x52);
-//        	    MiApp_WriteData(0x6F);
-//        	    MiApp_WriteData(0x63);
-//        	    MiApp_WriteData(0x6B);
-//        	    MiApp_WriteData(0x73);
-//        	    MiApp_WriteData(0x21);
-
-        	    	    
-                if( MiApp_UnicastConnection(ConnectionEntry, FALSE) == FALSE )
-                    Pkt_Loss_Cnt++;
-        	    else
-                {
-                    LED1 ^= 1;
-        	        Pkt_Loss_Cnt = 0;
-
-                }
-        	        
-//        	    Tx_Packet = FALSE;
-    		}
+    while (Run_Demo)
+    {
+        event = APP_PacketDispatchTask(exitPending ? APP_PACKET_RANGE_EXIT_WAIT :
+            APP_PACKET_RANGE_DEMO, ConnectionEntry, &rssi);
+        if (exitPending)
+        {
+            if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT ||
+                MiWi_TickGetDiff(MiWi_TickGet(), tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT))
+                Run_Demo = FALSE;
+            continue;
         }
-	    else if(switch_val == SW1)
-	    {
-		    /*******************************************************************/
-		    // Send Exit Demo Request Packet and exit Range Demo
-		    /*******************************************************************/
-		    MiApp_FlushTx();
-		    MiApp_WriteData(EXIT_PKT);
-		    MiApp_WriteData(0xFF);
-		    End_Demo = MiApp_UnicastConnection(ConnectionEntry, FALSE);
-
-		    LCDBacklightON();
-		    LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, TRUE);
-		    LCDBacklightOFF();
-
-            tick1 = MiWi_TickGet();
-		    // Wait for ACK Packet
-		    while(Run_Demo)
-		    {
-			    tick2 = MiWi_TickGet();
-                if ((MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT)))
-                {
-                    Run_Demo = FALSE;
-	                tick1 = MiWi_TickGet();
-				}
-                event = APP_PacketDispatchTask(APP_PACKET_RANGE_EXIT_WAIT, ConnectionEntry, NULL);
-                if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT)
-                    Run_Demo = FALSE;
-		    }
-	    }
-
-
-
-	    // Check if Message Available
-        event = APP_PacketDispatchTask(APP_PACKET_RANGE_DEMO, ConnectionEntry, &rssi);
         if (event == APP_PACKET_EVENT_EXIT)
         {
-            Run_Demo = FALSE;
-            LCDBacklightON();
-            LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, TRUE);
-            LCDBacklightOFF();
+            LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, 0);
+            break;
         }
-        
+
+        switch_val = ButtonPressed();
+        if (switch_val == SW2)
+        {
+            LCDDisplay((char *)"Checking Signal Strength...", 0, 0);
+            if (!APP_SendPacket(ConnectionEntry, FALSE, rangePacket, sizeof(rangePacket)))
+                ++Pkt_Loss_Cnt;
+            else
+            {
+                if (!APP_PanNonblocking())
+                    LED1 ^= 1;
+                Pkt_Loss_Cnt = 0;
+            }
+        }
+        else if (switch_val == SW1)
+        {
+            End_Demo = APP_SendPacket(ConnectionEntry, FALSE, exitPacket, sizeof(exitPacket));
+            LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, 0);
+            if (!End_Demo)
+                break;
+            tick1 = MiWi_TickGet();
+            exitPending = TRUE;
+            continue;
+        }
+
         /*******************************************************************/
         // Read current tickcount
         /*******************************************************************/
@@ -265,7 +226,7 @@ void RangeDemo(void)
 		        }
 		        else
 		        {
-			        LCDDisplay((char *)"No Device Found or Out of Range ", 0, TRUE);
+			        LCDDisplay((char *)"No Device Found or Out of Range ", 0, 0);
 //                        LED0 = 0;
 //                        LED1 = 0;
 //                        LED2 = 1;

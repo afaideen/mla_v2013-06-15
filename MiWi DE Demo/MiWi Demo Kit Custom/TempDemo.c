@@ -218,6 +218,30 @@ BOOL Run_Demo;
 static DWORD packetHandled, packetRejected, packetIgnored, packetReplyFailed;
 static BOOL ProcessConfigPayloadFrom(const BYTE *payload, BYTE peerIndex);
 
+/* Never fall back to blocking network ACK waits on the PAN coordinator.
+ * QueueDirect copies bytes and records rejected requests. */
+BOOL APP_PanNonblocking(void)
+{
+#ifdef MIWI_PRO_ASYNC_TX
+    return role == ROLE_PAN_COORDINATOR;
+#else
+    return FALSE;
+#endif
+}
+
+BOOL APP_SendPacket(BYTE peer, BOOL secure, const BYTE *payload, BYTE length)
+{
+    BYTE i;
+#ifdef MIWI_PRO_ASYNC_TX
+    if (APP_PanNonblocking())
+        return MiWiPRO_QueueDirect(peer, secure, payload, length);
+#endif
+    MiApp_FlushTx();
+    for (i = 0; i < length; ++i)
+        MiApp_WriteData(payload[i]);
+    return MiApp_UnicastConnection(peer, secure);
+}
+
 void APP_PacketResetStats(void)
 {
     packetHandled = 0;
@@ -254,7 +278,8 @@ static BYTE PacketFindPeer(const RECEIVED_MESSAGE *message)
 
 static void PacketNotify(APP_PACKET_MODE mode, char *text)
 {
-    if (mode == APP_PACKET_NORMAL || mode == APP_PACKET_TEMP_DEMO)
+    /* Do not redraw the LCD for every received control packet on the PAN. */
+    if (!APP_PanNonblocking() && (mode == APP_PACKET_NORMAL || mode == APP_PACKET_TEMP_DEMO))
         LCDDisplay(text, 0, 0);
 }
 
@@ -262,7 +287,7 @@ static APP_PACKET_EVENT PacketDispatch(const RECEIVED_MESSAGE *message,
                                        APP_PACKET_MODE mode, BYTE peerIndex,
                                        BYTE *rangeRssi)
 {
-    BYTE peer, cmd, rssi;
+    BYTE peer, cmd, rssi, ack = ACK_PKT;
     DWORD timestamp;
     BOOL success;
     const BYTE *payload;
@@ -298,6 +323,13 @@ static APP_PACKET_EVENT PacketDispatch(const RECEIVED_MESSAGE *message,
     switch (cmd)
     {
         case CONFIG_PKT:
+            /* Live PAN reconfiguration and EEPROM persistence are maintenance
+             * operations, not steady-state RX work. */
+            if (APP_PanNonblocking())
+            {
+                ++packetRejected;
+                return APP_PACKET_EVENT_NONE;
+            }
             if (!ProcessConfigPayloadFrom(payload, peer))
                 ++packetReplyFailed;
             PacketNotify(mode, (char *)"Set config");
@@ -333,12 +365,15 @@ static APP_PACKET_EVENT PacketDispatch(const RECEIVED_MESSAGE *message,
             if (mode == APP_PACKET_TEMP_DEMO)
             {
                 NodeTemp[0].Rssi = rssi;
-                LCDErase();
-                sprintf((char *)LCDText, "%s",
-                        rssi > 120 ? "Strength: High" :
-                        rssi > 60 ? "Strength: Medium" : "Strength: Low");
-                sprintf((char *)&LCDText[16], "Rcv RSSI: %3u", (unsigned int)rssi);
-                LCDUpdate();
+                if (!APP_PanNonblocking())
+                {
+                    LCDErase();
+                    sprintf((char *)LCDText, "%s",
+                            rssi > 120 ? "Strength: High" :
+                            rssi > 60 ? "Strength: Medium" : "Strength: Low");
+                    sprintf((char *)&LCDText[16], "Rcv RSSI: %3u", (unsigned int)rssi);
+                    LCDUpdate();
+                }
             }
             ++packetHandled;
             return APP_PACKET_EVENT_RANGE;
@@ -350,12 +385,12 @@ static APP_PACKET_EVENT PacketDispatch(const RECEIVED_MESSAGE *message,
                 return APP_PACKET_EVENT_NONE;
             }
             /* Respond to the actual source, never a hard-coded connection. */
-            MiApp_FlushTx();
-            MiApp_WriteData(ACK_PKT);
-            success = MiApp_UnicastConnection(peer, (mode == APP_PACKET_RANGE_DEMO || mode == APP_PACKET_RANGE_EXIT_WAIT) ? FALSE : security);
+            success = APP_SendPacket(peer,
+                (mode == APP_PACKET_RANGE_DEMO || mode == APP_PACKET_RANGE_EXIT_WAIT) ? FALSE : security,
+                &ack, 1);
             if (!success)
                 ++packetReplyFailed;
-            else if (mode == APP_PACKET_TEMP_DEMO)
+            else if (mode == APP_PACKET_TEMP_DEMO && !APP_PanNonblocking())
                 LED1 ^= 1;
             ++packetHandled;
             return APP_PACKET_EVENT_EXIT;
@@ -440,7 +475,8 @@ APP_PACKET_EVENT APP_PacketDispatchTask(APP_PACKET_MODE mode, BYTE peerIndex, BY
 void TempDemo(void)
 {
     uint32_t timestamp;
-    BYTE val;
+    BYTE val, exitPacket = EXIT_PKT;
+    BOOL exitPending = FALSE;
     
     WORD VBGResult;
     float temp, batt;
@@ -499,7 +535,14 @@ void TempDemo(void)
     
     while(Run_Demo)
     {
-        event = APP_PacketDispatchTask(APP_PACKET_TEMP_DEMO, 0, NULL);
+        event = APP_PacketDispatchTask(exitPending ? APP_PACKET_EXIT_WAIT : APP_PACKET_TEMP_DEMO, 0, NULL);
+        if (exitPending)
+        {
+            if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT ||
+                MiWi_TickGetDiff(MiWi_TickGet(), tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT))
+                Run_Demo = FALSE;
+            continue;
+        }
         if (event == APP_PACKET_EVENT_EXIT)
         {
             Run_Demo = FALSE;
@@ -566,7 +609,7 @@ void TempDemo(void)
             success = FALSE;
 
 #ifdef MIWI_PRO_ASYNC_TX
-            if (MiWiPRO_CanQueueDirect(0))
+            if (APP_PanNonblocking())
             {
                 BYTE tempPayload[11];
                 tempPayload[0] = TEMP_PKT;
@@ -581,7 +624,10 @@ void TempDemo(void)
                 tempPayload[9] = myShortAddress.v[1];
                 tempPayload[10] = myShortAddress.v[0];
                 /* TRUE means queued; actual outcome is in TX diagnostics. */
-                MiWiPRO_QueueDirect(0, security, tempPayload, sizeof(tempPayload));
+                if (!APP_SendPacket(0, security, tempPayload, sizeof(tempPayload)))
+                    ++Pkt_Loss_Cnt;
+                else
+                    Pkt_Loss_Cnt = 0;
             }
             else
 #endif
@@ -624,29 +670,20 @@ void TempDemo(void)
              /*******************************************************************/
         	// Send Exit Demo Request Packet and exit Temp Demo
         	/*******************************************************************/ 
-            MiApp_FlushTx();    
-            MiApp_WriteData(EXIT_PKT);   
-            val = MiApp_UnicastConnection(0, FALSE);
-            if(val == 1) {
-                LED1 ^= 1; // Toggle LED1 if unicast was successful
-            }
+            val = APP_SendPacket(0, FALSE, &exitPacket, 1);
+            if (val && !APP_PanNonblocking())
+                LED1 ^= 1;
             LCDBacklightON();
-            LCDDisplay((char *)"   Exiting....     Temp Demo  ", 0, 300);
+            LCDDisplay((char *)"   Exiting....     Temp Demo  ", 0, 0);
             LCDBacklightOFF();
-            
-            /*******************************************************************/
-            // Wait for ACK Packet or Timeout
-            /*******************************************************************/
-            tick1 = MiWi_TickGet();
-            while(Run_Demo)
+            if (!val)
+                Run_Demo = FALSE;
+            else
             {
-                event = APP_PacketDispatchTask(APP_PACKET_EXIT_WAIT, 0, NULL);
-                tick2 = MiWi_TickGet();
-                if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT ||
-                    MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT))
-                    Run_Demo = FALSE;
-            } 
-            return;
+                tick1 = MiWi_TickGet();
+                exitPending = TRUE;
+            }
+
         }
 
     }
@@ -865,7 +902,7 @@ void PrintTempLCD(void)
                 (unsigned int)(battery % 100u));
 #endif
     }
-    LCDErase();
+    /* All 32 display positions are overwritten. */
     for (i = 0; i < 16; ++i)
     {
         LCDText[i] = i < strlen(line1) ? line1[i] : ' ';
@@ -883,15 +920,15 @@ int FindConnectionIndexByShortAddr(uint8_t* addr)
            ConnectionTable[i].status.bits.shortAddressValid &&
            ConnectionTable[i].PANID.Val == myPANID.Val)
         {
-            // Usually compare short address (2 bytes)
+            /* Compare the two-byte short address. */
             if(ConnectionTable[i].AltAddress.v[0] == addr[0] &&
                ConnectionTable[i].AltAddress.v[1] == addr[1])
             {
-                return i; // Found
+                return i; /* Found */
             }
         }
     }
-    return -1; // Not found
+    return -1; /* Not found */
 }
 BOOL sendReplyConfigPKT(void)
 {
@@ -900,7 +937,7 @@ BOOL sendReplyConfigPKT(void)
 
 BOOL sendReplyConfigTo(BYTE *sourceAddress)
 {
-    BYTE payload[8], i;
+    BYTE payload[8];
     int connIndex;
     if (sourceAddress == NULL)
         return FALSE;
@@ -916,14 +953,7 @@ BOOL sendReplyConfigTo(BYTE *sourceAddress)
     payload[5] = role;
     payload[6] = myShortAddress.v[1];
     payload[7] = myShortAddress.v[0];
-#ifdef MIWI_PRO_ASYNC_TX
-    if (MiWiPRO_CanQueueDirect((BYTE)connIndex))
-        return MiWiPRO_QueueDirect((BYTE)connIndex, FALSE, payload, sizeof(payload));
-#endif
-    MiApp_FlushTx();
-    for (i = 0; i < sizeof(payload); ++i)
-        MiApp_WriteData(payload[i]);
-    return MiApp_UnicastConnection((BYTE)connIndex, FALSE);
+    return APP_SendPacket((BYTE)connIndex, FALSE, payload, sizeof(payload));
 }
 
 BOOL sendPONGPKT(void)
@@ -933,7 +963,7 @@ BOOL sendPONGPKT(void)
 
 BOOL sendPONGTo(BYTE *sourceAddress)
 {
-    BYTE payload[3], i;
+    BYTE payload[3];
     int connIndex;
     if (sourceAddress == NULL)
         return FALSE;
@@ -944,14 +974,7 @@ BOOL sendPONGTo(BYTE *sourceAddress)
     payload[0] = PONG_PKT;
     payload[1] = myShortAddress.v[1];
     payload[2] = myShortAddress.v[0];
-#ifdef MIWI_PRO_ASYNC_TX
-    if (MiWiPRO_CanQueueDirect((BYTE)connIndex))
-        return MiWiPRO_QueueDirect((BYTE)connIndex, FALSE, payload, sizeof(payload));
-#endif
-    MiApp_FlushTx();
-    for (i = 0; i < sizeof(payload); ++i)
-        MiApp_WriteData(payload[i]);
-    return MiApp_UnicastConnection((BYTE)connIndex, FALSE);
+    return APP_SendPacket((BYTE)connIndex, FALSE, payload, sizeof(payload));
 }
 
 void processConfigPKT(void)
