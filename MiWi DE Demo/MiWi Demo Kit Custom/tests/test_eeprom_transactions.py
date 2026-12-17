@@ -12,6 +12,8 @@ def extract(path, first, last):
 
 guard = extract("WirelessProtocols/MSPI.c", "/* PHASE16 EEPROM GUARD BEGIN */", "/* PHASE16 EEPROM GUARD END */")
 nvm = extract("WirelessProtocols/NVM.c", "/* PHASE16 EEPROM NVM BEGIN */", "/* PHASE16 EEPROM NVM END */")
+mac_source = (root / "MAC_EEProm.c").read_text(encoding="utf-8")
+mac = mac_source[mac_source.index("void EEPROMRead(BYTE *dest, BYTE addr, BYTE count)\n{"):]
 stubs = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -23,6 +25,10 @@ stubs = r'''
 #include "MSPI_EEPROM.h"
 #include "MSPI_EEPROM.h"
 #include "NVMAsync.h"
+#if defined(NVM_ASYNC_ENABLED)
+#define MY_ADDRESS_LENGTH 8
+static BYTE myLongAddress[MY_ADDRESS_LENGTH];
+#endif
 #define MCHP_EEPROM 2
 #define MCHP_4KBIT 3
 #define NVM_PAGE_SIZE 16
@@ -217,6 +223,40 @@ int main(void)
         puts("PASS: cooperative snapshot, one command per call, WIP stall yields, page split, rejection, synchronous ordering");
     }
     #endif
+    #if defined(NVM_ASYNC_ENABLED)
+    /* Factory EUI uses the real guarded NVMRead path, including ordering. */
+    {
+        static const BYTE factory[6]={0x10,0x21,0x32,0x43,0x54,0x65};
+        static const BYTE expected[8]={0x65,0x54,0x43,0xFE,0xFF,0x32,0x21,0x10};
+        BYTE result[6];
+        DWORD txBefore, flushBefore, pendingBefore;
+        unsigned writesBefore;
+        RFIE=1; RF_INT_PIN=1; expected_ie=1;
+        memcpy(memory+EEPROM_MAC_ADDR,factory,sizeof(factory));
+        assert(NVMAsyncSchedule(source, 120, 4));
+        flushBefore=nvmAsyncFlushes;
+        EEPROMRead(result, EEPROM_MAC_ADDR, sizeof(result));
+        assert(!NVMAsyncBusy() && nvmAsyncFlushes==flushBefore+1);
+        assert(!memcmp(result,factory,sizeof(factory)));
+        writesBefore=writes;
+        busy=2;
+        RF_INT_PIN=0; RFIF=0;
+        pendingBefore=mspiEepromPendingIrqs;
+        Read_MAC_Address();
+        assert(!memcmp(myLongAddress,expected,sizeof(expected)));
+        assert(!memcmp(memory+EEPROM_MAC_ADDR,factory,sizeof(factory)));
+        assert(!busy && writes==writesBefore && MAC_nCS && RFIE && RFIF);
+        assert(mspiEepromPendingIrqs>pendingBefore);
+        RFIE=0; RFIF=1; expected_ie=0;
+        EEPROMRead(result, EEPROM_MAC_ADDR, sizeof(result));
+        assert(!RFIE && RFIF && MAC_nCS);
+        assert(!memcmp(result,factory,sizeof(factory)));
+        txBefore=mspiEepromTransactions;
+        EEPROMRead(result, EEPROM_MAC_ADDR, 0);
+        assert(mspiEepromTransactions==txBefore);
+        puts("PASS: protected MAC read, pending IRQ, EUI mapping, busy readiness, prior write flush and zero length");
+    }
+    #endif
     puts("PASS: legacy SPI header collision, INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
     return 0;
 }
@@ -231,7 +271,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "#ifndef MOCK_GENERIC_TYPES_H\n#define MOCK_GENERIC_TYPES_H\n"
         "#include <stdint.h>\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\n"
         "typedef uint32_t DWORD;\ntypedef int BOOL;\n#define TRUE 1\n#define FALSE 0\n#endif\n", encoding="utf-8")
-    path.write_text(stubs + guard + nvm + test, encoding="utf-8")
+    path.write_text(stubs + guard + nvm + "\n#if defined(NVM_ASYNC_ENABLED)\n"
+                    + mac + "\n#endif\n" + test, encoding="utf-8")
     # Check both the legacy and actual target header feature selection.
     target_flags = ["__PIC32MX__", "WIRELESS_EVAL_BOARD", "HARDWARE_SPI",
                     "MRF24J40", "EEPROM_SHARE_SPI", "ENABLE_NVM",

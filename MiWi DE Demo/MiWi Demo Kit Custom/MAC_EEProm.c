@@ -8,7 +8,7 @@
 *
 * Copyright and Disclaimer Notice
 *
-* Copyright © 2007-2010 Microchip Technology Inc.  All rights reserved.
+* Copyright ¬© 2007-2010 Microchip Technology Inc.  All rights reserved.
 *
 * Microchip licenses to you the right to use, modify, copy and distribute 
 * Software only when embedded on a Microchip microcontroller or digital 
@@ -19,7 +19,7 @@
 * You should refer to the license agreement accompanying this Software for 
 * additional information regarding your rights and obligations.
 *
-* SOFTWARE AND DOCUMENTATION ARE PROVIDED ìAS ISî WITHOUT WARRANTY OF ANY 
+* SOFTWARE AND DOCUMENTATION ARE PROVIDED ‚ÄúAS IS‚Äù WITHOUT WARRANTY OF ANY 
 * KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION, ANY 
 * WARRANTY OF MERCHANTABILITY, TITLE, NON-INFRINGEMENT AND FITNESS FOR A 
 * PARTICULAR PURPOSE. IN NO EVENT SHALL MICROCHIP OR ITS LICENSORS BE 
@@ -43,6 +43,13 @@
 #include "MAC_EEProm.h"
 #include "SystemProfile.h"
 #include "WirelessProtocols/MSPI.h"
+
+/* The legacy EEPROM.h and NVM.h use the same __EEPROM_H guard.
+ * Declare the localized NVM entry point explicitly for this target so
+ * that a legacy header included earlier cannot hide its prototype. */
+#if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI) && defined(ENABLE_NVM) && defined(USE_EXTERNAL_EEPROM) && !defined(USE_EXTERNAL_SPIFLASH)
+extern void NVMRead(BYTE *dest, WORD addr, WORD count);
+#endif
 
 
 #define SPI_WRT_STATUS  0x01
@@ -78,6 +85,13 @@ extern BYTE myLongAddress[];
 **********************************************************************/   
 void EEPROMRead(BYTE *dest, BYTE addr, BYTE count)
 {
+#if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI) && defined(ENABLE_NVM) && defined(USE_EXTERNAL_EEPROM) && !defined(USE_EXTERNAL_SPIFLASH)
+    /* PHASE16.5 MAC EEPROM READ */
+    /* Foreground only. The shared NVM driver drains older deferred
+     * writes, waits for WIP to clear, and owns each SPI1 transaction.
+     * Do not select EEPROM CS or mask RFIE again here. */
+    NVMRead(dest, (WORD)addr, (WORD)count);
+#else
     MAC_nCS = 0;
 #if defined(WIRELESS_EVAL_BOARD)
     SPIPut(SPI_READ);
@@ -97,6 +111,7 @@ void EEPROMRead(BYTE *dest, BYTE addr, BYTE count)
     }
 #endif
     MAC_nCS = 1;
+#endif
 } 
 
 
