@@ -70,6 +70,7 @@ OBJECTFILES=${OBJECTDIR}/_ext/1472/DemoOutput.o ${OBJECTDIR}/_ext/546296802/MiWi
 SOURCEFILES=../DemoOutput.c ../../../../Microchip/WirelessProtocols/MiWiHelper.c ../BSP_MiWiDemoBd.c ../LCD_ST7032.c ../MAC_EEProm.c ../App_ConfigureControl.c ../DemoTest.c ../../../../Microchip/Common/TimeDelay.c ../../../../Microchip/WirelessProtocols/MSPI.c ../../../../Microchip/WirelessProtocols/SymbolTime.c ../../../../Microchip/WirelessProtocols/MiWi/MiWi.c ../../../../Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c ../../../../Microchip/WirelessProtocols/P2P/P2P.c ../LocalFiles/NVM.c ../../../../Microchip/Transceivers/crc.c ../../../../Microchip/Transceivers/security.c ../../../../Microchip/Transceivers/MRF24J40/MRF24J40.c ../../../../Microchip/Transceivers/MRF49XA/MRF49XA.c ../../../../Microchip/Transceivers/MRF89XA/MRF89XA.c
 
 
+
 CFLAGS=
 ASFLAGS=
 LDLIBSOPTIONS=

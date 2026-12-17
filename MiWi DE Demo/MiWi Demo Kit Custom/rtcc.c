@@ -9,7 +9,11 @@
 //#include "common.h"
 #include "definitions.h"
 //#include "TimeDelay.h"
+#if defined(__PIC32MX__)
+#include <peripheral/rtcc.h>
+#else
 #include "TCPIP Stack/Delay.h"
+#endif
 
 rtccTimeDate RTCC_ReadTime(void);
 void RTCC_TimestampToDate(uint32_t timestamp, rtccTimeDate *time);
@@ -28,6 +32,11 @@ uint8_t DECtoBCD(uint8_t dec) {
 }
 
 void RTCC_Init(void) {
+#if defined(__PIC32MX__)
+    if (!RtccGetEnable()) {
+        RTCC_WriteTimeDate(25, 3, 1, 12, 0, 0, 6);
+    }
+#else
     unsigned char config1=0x00;
     unsigned char config2=0x00;
     // Step 1: Configure Timer1 for external 32.768 kHz crystal
@@ -67,6 +76,7 @@ void RTCC_Init(void) {
     PIE3bits.RTCCIE  = 0;       // RTCC interrupt OFF initially
 //    INTCONbits.PEIE  = 1;       // Peripheral interrupts enabled
 //    INTCONbits.GIE   = 1;       // Global interrupts enabled
+#endif
 }
 
 void RTCC_SetFromMiWiTimestamp(uint32_t timestamp)
@@ -82,7 +92,7 @@ void RTCC_SetFromMiWiTimestamp(uint32_t timestamp)
     hour  = BCDtoDEC(new_time.f.hour);
     min   = BCDtoDEC(new_time.f.min);
     sec   = BCDtoDEC(new_time.f.sec);
-    wday  = BCDtoDEC(new_time.f.wday); // or set to 0 if not using weekday
+    wday  = (timestamp / 86400UL + 4) % 7;  // The Unix epoch began on Thursday.
 
     RTCC_WriteTimeDate(year, month, mday, hour, min, sec, wday);
 }
@@ -91,6 +101,24 @@ void RTCC_WriteTimeDate(unsigned char year, unsigned char month, unsigned char m
                         unsigned char hour, unsigned char min, unsigned char sec, 
                         unsigned char wday) 
 {
+#if defined(__PIC32MX__)
+    rtccTime time = {0};
+    rtccDate date = {0};
+
+    time.hour = DECtoBCD(hour);
+    time.min = DECtoBCD(min);
+    time.sec = DECtoBCD(sec);
+    date.year = DECtoBCD(year);
+    date.mon = DECtoBCD(month);
+    date.mday = DECtoBCD(mday);
+    date.wday = wday;
+
+    if (RtccGetEnable()) {
+        RtccSetTimeDate(time.l, date.l);
+    } else {
+        RtccOpen(time.l, date.l, 0);
+    }
+#else
     /* Disable Interrupt */
 	INTCONbits.PEIE = 0;
     // Enable RTCC writing
@@ -117,10 +145,25 @@ void RTCC_WriteTimeDate(unsigned char year, unsigned char month, unsigned char m
 //    // Disable RTCC writing after setup
 //    RTCCFGbits.RTCWREN = 0;  
     INTCONbits.PEIE = 1;
+#endif
 }
 
 
 void RTCC_ReadTimeDate(rtccTimeDate *time) {
+#if defined(__PIC32MX__)
+    rtccTime clock;
+    rtccDate date;
+
+    RtccGetTimeDate(&clock, &date);
+    time->f.year = date.year;
+    time->f.rsvd = 0;
+    time->f.mday = date.mday;
+    time->f.mon = date.mon;
+    time->f.hour = clock.hour;
+    time->f.wday = date.wday;
+    time->f.sec = clock.sec;
+    time->f.min = clock.min;
+#else
     // Start reading from Year register (RTCPTR=0b11)
     RTCCFGbits.RTCPTR1 = 1;
     RTCCFGbits.RTCPTR0 = 1;
@@ -136,6 +179,7 @@ void RTCC_ReadTimeDate(rtccTimeDate *time) {
 
     time->f.sec  = RTCVALL;   // Seconds
     time->f.min  = RTCVALH;   // Minutes
+#endif
 }
 
 

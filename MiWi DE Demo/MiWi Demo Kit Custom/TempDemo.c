@@ -102,7 +102,6 @@ void TempDemo(void)
     float temp, batt;
     int tempToSend;
     MIWI_TICK tick1, tick2, tick3;
-    MIWI_TICK sw1_timer, sw2_timer;
     BYTE switch_val, i;
     BOOL success;
     short tempRaw; 
@@ -136,8 +135,13 @@ void TempDemo(void)
         
     }
 
-    temp = ReadTemperature();  // Read ADC temperature
-    batt = ReadBatt();  // Read ADC battery
+#if defined(__PIC32MX__)
+    temp = ReadTempSensor_WirelessEvalBoard();
+    batt = 0.0f;  // The evaluation board BSP has no battery-voltage input.
+#else
+    temp = ReadTemperature();
+    batt = ReadBatt();
+#endif
     
     NodeTemp[0].TempValue = temp;
     NodeTemp[0].BattValue = batt;
@@ -149,6 +153,7 @@ void TempDemo(void)
     
     while(Run_Demo)
     {
+        APP_RX_DiagnosticsTask();
         /*******************************************************************/
         // Read current tickcount
         /*******************************************************************/
@@ -176,10 +181,9 @@ void TempDemo(void)
 		/*******************************************************************/
 		// Read the Temp every TEMP_SECOND_INTERVAL
 		/*******************************************************************/
-//        switch_val = ButtonPressed();
 //		if ((MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * TEMP_SECOND_INTERVAL)))
-//        if (switch_val == SW2)
-        if (SW_Pressed(&PORTB, 2, &sw1_timer, 350))
+        switch_val = ButtonPressed();
+        if (switch_val == SW2)
 		{
 			
             /*******************************************************************/
@@ -208,6 +212,27 @@ void TempDemo(void)
             
             success = FALSE;
 
+#ifdef MIWI_PRO_ASYNC_TX
+            if (MiWiPRO_CanQueueDirect(0))
+            {
+                BYTE tempPayload[11];
+                tempPayload[0] = TEMP_PKT;
+                tempPayload[1] = (BYTE)(timestamp >> 24);
+                tempPayload[2] = (BYTE)(timestamp >> 16);
+                tempPayload[3] = (BYTE)(timestamp >> 8);
+                tempPayload[4] = (BYTE)timestamp;
+                tempPayload[5] = (BYTE)(temp_ >> 8);
+                tempPayload[6] = (BYTE)temp_;
+                tempPayload[7] = (BYTE)(batt_ >> 8);
+                tempPayload[8] = (BYTE)batt_;
+                tempPayload[9] = myShortAddress.v[1];
+                tempPayload[10] = myShortAddress.v[0];
+                /* TRUE means queued; actual outcome is in TX diagnostics. */
+                MiWiPRO_QueueDirect(0, security, tempPayload, sizeof(tempPayload));
+            }
+            else
+#endif
+            {
             for (i = 0; i <= MAX_TX_RETRY; i++) // Try up to 3 times (initial + 2 retries)
             {
                 MiApp_FlushTx();
@@ -236,9 +261,9 @@ void TempDemo(void)
             {
                 Pkt_Loss_Cnt++;
             }
+            } /* legacy synchronous path */
 		}
-//        else if (switch_val == SW1)
-        else if (SW_Pressed(&PORTB, 1, &sw1_timer, 350))
+        else if (switch_val == SW1)
         {
             /*******************************************************************/
             // Check if User wants to Exit Demo
@@ -262,12 +287,13 @@ void TempDemo(void)
             tick1 = MiWi_TickGet();
             while(Run_Demo)
             {
-                if(MiApp_MessageAvailable())
+        APP_RX_DiagnosticsTask();
+                if(APP_RX_MessageAvailable())
                 {
-                    if(rxMessage.Payload[0] == ACK_PKT)          
+                    if(appRxMessage.Payload[0] == ACK_PKT)
                         Run_Demo = FALSE;
                         
-                    MiApp_DiscardMessage();
+                    APP_RX_DiscardMessage();
                 }
                 if ((MiWi_TickGetDiff(tick2,tick1) > (ONE_SECOND * EXIT_DEMO_TIMEOUT)))
                     Run_Demo = FALSE;
@@ -285,7 +311,7 @@ void TempDemo(void)
         // been received, all information will be stored in the rxFrame, 
         // structure of RECEIVED_MESSAGE.
         /*******************************************************************/
-        if(MiApp_MessageAvailable())
+        if(APP_RX_MessageAvailable())
         {    
             
             /*******************************************************************/	
@@ -294,9 +320,9 @@ void TempDemo(void)
             index = 0xFF;
             for(i = 0; i < CONNECTION_SIZE; i++)
 			{
-				if((ConnectionTable[i].status.bits.isValid) && 
-                        (ConnectionTable[i].AltAddress.v[0] == rxMessage.SourceAddress[0]) && 
-                        (ConnectionTable[i].AltAddress.v[1] == rxMessage.SourceAddress[1])
+				if((appRxMessage.flags.bits.srcPrsnt && appRxMessage.flags.bits.altSrcAddr && appRxMessage.SourceAddress != NULL) && (ConnectionTable[i].status.bits.isValid) &&
+                        (ConnectionTable[i].AltAddress.v[0] == appRxMessage.SourceAddress[0]) &&
+                        (ConnectionTable[i].AltAddress.v[1] == appRxMessage.SourceAddress[1])
                 )
 				{
                     index = i;
@@ -305,7 +331,8 @@ void TempDemo(void)
                 }
             }
 			
-            MiApp_DiscardMessage();
+            if (index == 0xFF)
+                APP_RX_DiscardMessage();
             tick3 = MiWi_TickGet();
         }
     }   
@@ -315,12 +342,33 @@ void CheckPKT(BYTE i)
     BYTE rssi = 0;
     BOOL val;
     uint32_t timestamp;
+    BYTE payload[RX_BUFFER_SIZE];
+    BYTE source[MY_ADDRESS_LENGTH];
+    BYTE payloadLength;
+    BYTE sourceLength;
+    BYTE j;
+    payloadLength = appRxMessage.PayloadSize;
+    sourceLength = 0;
+    if (appRxMessage.flags.bits.srcPrsnt && appRxMessage.SourceAddress != NULL)
+        sourceLength = appRxMessage.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH;
+    rssi = appRxMessage.PacketRSSI;
+    if (payloadLength == 0 || payloadLength > sizeof(payload))
+    {
+        APP_RX_DiscardMessage();
+        return;
+    }
+    for (j = 0; j < payloadLength; j++)
+        payload[j] = appRxMessage.Payload[j];
+    for (j = 0; j < sourceLength; j++)
+        source[j] = appRxMessage.SourceAddress[j];
+    APP_RX_DiscardMessage();
+    APP_RX_RecordPacket();
     /*******************************************************************/	
     // Check if Exit Demo Packet
     /*******************************************************************/   
-    if (rxMessage.Payload[0] == CONFIG_PKT)
+    if (payload[0] == CONFIG_PKT && payloadLength >= 8)
     {
-        processConfigPKT();
+        processConfigPayload(payload);
       
 //        nvmGetMyPANID(myPANID.v);
 //        nvmGetCurrentChannel(&currentChannel);
@@ -331,22 +379,22 @@ void CheckPKT(BYTE i)
         LCDDisplay((char *)"Set config", 0, 0);
 //        Reset();
     }
-    else if (rxMessage.Payload[0] == REQCONFIG_PKT)
+    else if (payload[0] == REQCONFIG_PKT && sourceLength == 2)
     {
-        sendReplyConfigPKT();
+        sendReplyConfigTo(source);
         LCDDisplay((char *)"Read config", 0, 0);
 
     }
-    else if (rxMessage.Payload[0] == PING_PKT)
+    else if (payload[0] == PING_PKT && sourceLength == 2)
     {
         // Send PONG reply to sender
-        sendPONGPKT();
+        sendPONGTo(source);
 
         LCDDisplay((char *)"Ping? Pong!", 0, FALSE);
 
 
     }
-    else if(rxMessage.Payload[0] == EXIT_PKT)
+    else if(payload[0] == EXIT_PKT)
     {
         MiApp_FlushTx();
         MiApp_WriteData(ACK_PKT);
@@ -359,23 +407,23 @@ void CheckPKT(BYTE i)
         LCDDisplay((char *)"   Exiting....     Temp Demo  ", 0, FALSE);
         LCDBacklightOFF();
     }
-    else if (rxMessage.Payload[0] == RTCCTIME_PKT && rxMessage.PayloadSize >= 5)
+    else if (payload[0] == RTCCTIME_PKT && payloadLength >= 5)
     {
         // Extract timestamp (bytes 1-4)
         timestamp = 
-            ((uint32_t)rxMessage.Payload[1] << 24) |
-            ((uint32_t)rxMessage.Payload[2] << 16) |
-            ((uint32_t)rxMessage.Payload[3] << 8)  |
-            ((uint32_t)rxMessage.Payload[4]);
+            ((uint32_t)payload[1] << 24) |
+            ((uint32_t)payload[2] << 16) |
+            ((uint32_t)payload[3] << 8)  |
+            ((uint32_t)payload[4]);
 
         // Call a function to set the RTCC
         RTCC_SetFromMiWiTimestamp(timestamp);
         LCDDisplay((char *)"RTCC updated!", 0, FALSE);
     }
-    else if(rxMessage.Payload[0] == RANGE_PKT)
+    else if(payload[0] == RANGE_PKT)
     {
         // Get RSSI value from Recieved Packet
-        rssi = rxMessage.PacketRSSI;
+
         #if defined(MRF89XA)
             rssi = rssi<<1;
         #endif
@@ -602,10 +650,17 @@ void PrintTempLCD(void)
         LCDText[i] = ' ';
 
     // ---- Line 2: Battery voltage (e.g. "Batt:3.76V") ----
-    intbatt = (int)batt;
-    decbatt = (int)((batt - intbatt) * 100.0 + 0.5);
-    if(decbatt < 0) decbatt = -decbatt;
-    sprintf((char *)&LCDText[16], (const far rom char *)"Batt:%d.%02dV", intbatt, decbatt);
+#if defined(__PIC32MX__)
+    if (CurrentNodeIndex == 0) {
+        sprintf((char *)&LCDText[16], (const far rom char *)"Batt: N/A");
+    } else
+#endif
+    {
+        intbatt = (int)batt;
+        decbatt = (int)((batt - intbatt) * 100.0 + 0.5);
+        if(decbatt < 0) decbatt = -decbatt;
+        sprintf((char *)&LCDText[16], (const far rom char *)"Batt:%d.%02dV", intbatt, decbatt);
+    }
 
     // Pad line 2 to 16 chars
     len2 = strlen((char *)&LCDText[16]);
@@ -636,54 +691,84 @@ int FindConnectionIndexByShortAddr(uint8_t* addr)
 }
 BOOL sendReplyConfigPKT(void)
 {
-    uint8_t addr_bytes[2];
-    BOOL ret;
-    BYTE connIndex;
-    
+    return sendReplyConfigTo(rxMessage.SourceAddress);
+}
+
+BOOL sendReplyConfigTo(BYTE *sourceAddress)
+{
+    BYTE payload[8], i;
+    int connIndex;
+    if (sourceAddress == NULL)
+        return FALSE;
+    connIndex = FindConnectionIndexByShortAddr(sourceAddress);
+    if (connIndex < 0 || connIndex >= CONNECTION_SIZE)
+        return FALSE;
+
+    payload[0] = REPLYCONFIG_PKT;
+    payload[1] = myPANID.v[0];
+    payload[2] = myPANID.v[1];
+    payload[3] = currentChannel;
+    payload[4] = security;
+    payload[5] = role;
+    payload[6] = myShortAddress.v[1];
+    payload[7] = myShortAddress.v[0];
+#ifdef MIWI_PRO_ASYNC_TX
+    if (MiWiPRO_CanQueueDirect((BYTE)connIndex))
+        return MiWiPRO_QueueDirect((BYTE)connIndex, FALSE, payload, sizeof(payload));
+#endif
     MiApp_FlushTx();
-    MiApp_WriteData(REPLYCONFIG_PKT);
-    MiApp_WriteData(myPANID.v[0]);  //0xCD
-    MiApp_WriteData(myPANID.v[1]);  //0xAB
-    MiApp_WriteData(currentChannel);
-    MiApp_WriteData(security);
-    MiApp_WriteData(role);
-    MiApp_WriteData(myShortAddress.v[1]);
-    MiApp_WriteData(myShortAddress.v[0]);
-    addr_bytes[0] = rxMessage.SourceAddress[0]; // LSB
-    addr_bytes[1] = rxMessage.SourceAddress[1]; // MSB
-    connIndex = FindConnectionIndexByShortAddr(addr_bytes);
-    // Send back to PAN using source address from rxMessage
-    ret = MiApp_UnicastConnection(connIndex, FALSE);
-    Nop();
-    return ret;
+    for (i = 0; i < sizeof(payload); ++i)
+        MiApp_WriteData(payload[i]);
+    return MiApp_UnicastConnection((BYTE)connIndex, FALSE);
 }
 
 BOOL sendPONGPKT(void)
 {
-    BOOL ret;
-    BYTE connIndex;
-    MiApp_FlushTx();
-    MiApp_WriteData(PONG_PKT);
-    MiApp_WriteData(myShortAddress.v[1]);
-    MiApp_WriteData(myShortAddress.v[0]);
-    connIndex = FindConnectionIndexByShortAddr(rxMessage.SourceAddress);
-    ret = MiApp_UnicastConnection(connIndex, FALSE);
-    return ret;
-   
+    return sendPONGTo(rxMessage.SourceAddress);
 }
+
+BOOL sendPONGTo(BYTE *sourceAddress)
+{
+    BYTE payload[3], i;
+    int connIndex;
+    if (sourceAddress == NULL)
+        return FALSE;
+    connIndex = FindConnectionIndexByShortAddr(sourceAddress);
+    if (connIndex < 0 || connIndex >= CONNECTION_SIZE)
+        return FALSE;
+
+    payload[0] = PONG_PKT;
+    payload[1] = myShortAddress.v[1];
+    payload[2] = myShortAddress.v[0];
+#ifdef MIWI_PRO_ASYNC_TX
+    if (MiWiPRO_CanQueueDirect((BYTE)connIndex))
+        return MiWiPRO_QueueDirect((BYTE)connIndex, FALSE, payload, sizeof(payload));
+#endif
+    MiApp_FlushTx();
+    for (i = 0; i < sizeof(payload); ++i)
+        MiApp_WriteData(payload[i]);
+    return MiApp_UnicastConnection((BYTE)connIndex, FALSE);
+}
+
 void processConfigPKT(void)
+{
+    if (rxMessage.PayloadSize >= 8)
+        processConfigPayload(rxMessage.Payload);
+}
+
+void processConfigPayload(const BYTE *payload)
 {
     BOOL val;
 //    BYTE security;
     
     // [1],[2] = address (can ignore or check if addressed to self)
-    uint16_t addr = (WORD)rxMessage.Payload[1] | ((WORD)rxMessage.Payload[2] << 8);
+    uint16_t addr = (WORD)payload[1] | ((WORD)payload[2] << 8);
     if (addr != myShortAddress.Val)
         return; // Not for me, ignore
-    myPANID.Val         = ((WORD)rxMessage.Payload[3]) | (((WORD)rxMessage.Payload[4]) << 8);
-    currentChannel      = rxMessage.Payload[5];
-    role                = rxMessage.Payload[6];
-    security            = rxMessage.Payload[7] ? TRUE : FALSE;
+    myPANID.Val         = ((WORD)payload[3]) | (((WORD)payload[4]) << 8);
+    currentChannel      = payload[5];
+    role                = payload[6];
+    security            = payload[7] ? TRUE : FALSE;
     Nop();
     // Store to EEPROM/NVM
     

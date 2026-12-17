@@ -218,17 +218,6 @@
         </file>
     </editor-bookmarks>
     <open-files xmlns="http://www.netbeans.org/ns/projectui-open-files/2">
-        <group>
-            <file>file:/C:/github/mla_v2013-06-15/Combo/MiWi%20Protocol%20to%20WiFi%20Wireless%20Demo%20Kit/Wireless_Eval_Board/MainDemoTest.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Combo/MiWi%20Protocol%20to%20WiFi%20Wireless%20Demo%20Kit/Wireless_Eval_Board/Configs/HWP%20PIC32%20EVAL_BRD.h</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/TCPIP%20Stack/WiFi/WFMac_24G.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/WirelessProtocols/EEPROM.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Combo/MiWi%20Protocol%20to%20WiFi%20Wireless%20Demo%20Kit/Wireless_Eval_Board/LocalFiles/MRF24J40.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/TCPIP%20Stack/WiFi/WFDriverCom_24G.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/WirelessProtocols/NVM.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/Include/WirelessProtocols/MiWiPRO/MiWiPRO.h</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c</file>
-            <file>file:/C:/github/mla_v2013-06-15/Microchip/Include/WirelessProtocols/MSPI.h</file>
-        </group>
+        <group/>
     </open-files>
 </project-private>

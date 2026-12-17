@@ -51,9 +51,9 @@
     /*********************************************************************/
 //    #define EIGHT_BIT_WIRELESS_BOARD
 //#if defined(SIMPLE_EXAMPLE)
-    #define MIWI_CARD_DEMO_BOARD
+//    #define MIWI_CARD_DEMO_BOARD
 //#else
-//    #define WIRELESS_EVAL_BOARD
+    #define WIRELESS_EVAL_BOARD
 //#endif
  
     #include "GenericTypeDefs.h"

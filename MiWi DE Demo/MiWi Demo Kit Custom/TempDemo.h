@@ -56,14 +56,34 @@ WORD Read_VBGVoltage(void);
 #if defined(__18CXX) && !defined(HI_TECH_C)	
 float ReadTempSensor(WORD VBGResult);
 #else
-float ReadTempSensor_WirelessEvalBoard(void);
+BYTE ReadTempSensor_WirelessEvalBoard(void);
 #endif
 void PrintTempLCD(void);
 BOOL SendData(BYTE target, int16_t tempCelsius, uint16_t battVoltage);
 float ReadTemperature(void);
 float ReadBatt(void);
 void processConfigPKT(void);
+void processConfigPayload(const BYTE *payload);
+BOOL sendPONGTo(BYTE *sourceAddress);
+BOOL sendReplyConfigTo(BYTE *sourceAddress);
 BOOL sendPONGPKT(void);
 BOOL sendReplyConfigPKT(void);
 void CheckPKT(BYTE i);
+#if defined(__PIC32MX__) && defined(MRF24J40)
+/* Foreground application RX FIFO. The exposed message is valid until discard. */
+#define APP_RX_QUEUE_DEPTH 8
+extern RECEIVED_MESSAGE appRxMessage;
+BOOL APP_RX_MessageAvailable(void);
+void APP_RX_DiscardMessage(void);
+void APP_RX_Pump(void);
+void APP_RX_RecordPacket(void);
+void APP_RX_DiagnosticsTask(void);
+#else
+#define appRxMessage rxMessage
+#define APP_RX_MessageAvailable() MiApp_MessageAvailable()
+#define APP_RX_DiscardMessage() MiApp_DiscardMessage()
+#define APP_RX_Pump() ((void)0)
+#define APP_RX_RecordPacket() ((void)0)
+#define APP_RX_DiagnosticsTask() ((void)0)
+#endif
 #endif

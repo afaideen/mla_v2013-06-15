@@ -21,7 +21,8 @@
       </logicalFolder>
       <logicalFolder name="Common" displayName="Common" projectFiles="true">
         <itemPath>../../../Microchip/Include/GenericTypeDefs.h</itemPath>
-        <itemPath>../../../Microchip/Include/WirelessProtocols/MSPI.h</itemPath>
+        <itemPath>../WirelessProtocols/MSPI.h</itemPath>
+        <itemPath>../WirelessProtocols/Console.h</itemPath>
         <itemPath>../../../Microchip/Include/Compiler.h</itemPath>
       </logicalFolder>
       <logicalFolder name="Protocols" displayName="Protocols" projectFiles="true">
@@ -29,21 +30,21 @@
         <itemPath>../../../Microchip/Include/WirelessProtocols/MCHP_API.h</itemPath>
         <itemPath>../../../Microchip/Include/WirelessProtocols/P2P/ConfigP2P.h</itemPath>
         <itemPath>../../../Microchip/Include/WirelessProtocols/MiWi/ConfigMiWi.h</itemPath>
-        <itemPath>../../../Microchip/Include/WirelessProtocols/SymbolTime.h</itemPath>
-        <itemPath>../../../Microchip/Include/WirelessProtocols/NVM.h</itemPath>
-        <itemPath>../../../Microchip/Include/WirelessProtocols/MiWiPRO/MiWiPRO.h</itemPath>
-        <itemPath>../../../Microchip/Include/WirelessProtocols/MiWiPRO/ConfigMiWiPRO.h</itemPath>
+        <itemPath>../WirelessProtocols/SymbolTime.h</itemPath>
+        <itemPath>../WirelessProtocols/NVM.h</itemPath>
+        <itemPath>../WirelessProtocols/MiWiPRO/MiWiPRO.h</itemPath>
+        <itemPath>../WirelessProtocols/MiWiPRO/ConfigMiWiPRO.h</itemPath>
         <itemPath>../../../Microchip/Include/WirelessProtocols/MiWi/MiWi.h</itemPath>
       </logicalFolder>
       <logicalFolder name="Transceivers"
                      displayName="Transceivers"
                      projectFiles="true">
         <itemPath>../../../Microchip/Include/Transceivers/crc.h</itemPath>
-        <itemPath>../../../Microchip/Include/Transceivers/Transceivers.h</itemPath>
+        <itemPath>../Transceivers/Transceivers.h</itemPath>
         <itemPath>../../../Microchip/Include/Transceivers/Security.h</itemPath>
-        <itemPath>../../../Microchip/Include/Transceivers/MRF24J40/MRF24J40.h</itemPath>
-        <itemPath>../../../Microchip/Include/Transceivers/MCHP_MAC.h</itemPath>
-        <itemPath>../../../Microchip/Include/Transceivers/MRF24J40/ConfigMRF24J40.h</itemPath>
+        <itemPath>../Transceivers/MRF24J40/MRF24J40.h</itemPath>
+        <itemPath>../Transceivers/MCHP_MAC.h</itemPath>
+        <itemPath>../Transceivers/MRF24J40/ConfigMRF24J40.h</itemPath>
         <itemPath>../../../Microchip/Include/Transceivers/MRF89XA/MRF89XA.h</itemPath>
         <itemPath>../../../Microchip/Include/Transceivers/MRF49XA/MRF49XA.h</itemPath>
         <itemPath>../../../Microchip/Include/Transceivers/MRF89XA/ConfigMRF89XA.h</itemPath>
@@ -78,21 +79,21 @@
       </logicalFolder>
       <logicalFolder name="Common" displayName="Common" projectFiles="true">
         <itemPath>../../../Microchip/Common/TimeDelay.c</itemPath>
-        <itemPath>../../../Microchip/WirelessProtocols/MSPI.c</itemPath>
+        <itemPath>../WirelessProtocols/MSPI.c</itemPath>
         <itemPath>../../../Microchip/TCPIP Stack/Delay.c</itemPath>
       </logicalFolder>
       <logicalFolder name="Protocols" displayName="Protocols" projectFiles="true">
         <itemPath>../../../Microchip/WirelessProtocols/MiWi/MiWi.c</itemPath>
         <itemPath>../../../Microchip/WirelessProtocols/P2P/P2P.c</itemPath>
-        <itemPath>../../../Microchip/WirelessProtocols/NVM.c</itemPath>
-        <itemPath>../../../Microchip/WirelessProtocols/SymbolTime.c</itemPath>
-        <itemPath>../../../Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c</itemPath>
-        <itemPath>../../../Microchip/WirelessProtocols/Console.c</itemPath>
+        <itemPath>../WirelessProtocols/NVM.c</itemPath>
+        <itemPath>../WirelessProtocols/SymbolTime.c</itemPath>
+        <itemPath>../WirelessProtocols/MiWiPRO/MiWiPRO.c</itemPath>
+        <itemPath>../WirelessProtocols/Console.c</itemPath>
       </logicalFolder>
       <logicalFolder name="Transceivers"
                      displayName="Transceivers"
                      projectFiles="true">
-        <itemPath>../../../Microchip/Transceivers/MRF24J40/MRF24J40.c</itemPath>
+        <itemPath>../Transceivers/MRF24J40/MRF24J40.c</itemPath>
         <itemPath>../../../Microchip/Transceivers/security.c</itemPath>
         <itemPath>../../../Microchip/Transceivers/MRF89XA/MRF89XA.c</itemPath>
       </logicalFolder>
@@ -118,7 +119,7 @@
         <targetPluginBoard></targetPluginBoard>
         <platformTool>RealICEPlatformTool</platformTool>
         <languageToolchain>C18</languageToolchain>
-        <languageToolchainVersion>3.46</languageToolchainVersion>
+        <languageToolchainVersion></languageToolchainVersion>
         <platform>3</platform>
       </toolsSet>
       <packs>
@@ -170,7 +171,7 @@
           <property key="enable-ou" value="true"/>
           <property key="enable-ow" value="true"/>
           <property key="extra-include-directories"
-                    value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA;"/>
+                    value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA;"/>
           <property key="optimization-master" value="Custom"/>
           <property key="preprocessor-macros" value="SIMPLE_EXAMPLE"/>
           <property key="procedural-abstraction-passes" value="0"/>
@@ -206,6 +207,14 @@
       <item path="../../../Microchip/TCPIP Stack/Delay.c"
             ex="true"
             overriding="false">
+        <C18>
+        </C18>
+        <C18-AS>
+        </C18-AS>
+        <C18-LD>
+        </C18-LD>
+        <C18LanguageToolchain>
+        </C18LanguageToolchain>
       </item>
       <item path="../../../Microchip/Transceivers/MRF89XA/MRF89XA.c"
             ex="true"
@@ -220,18 +229,6 @@
         </C18LanguageToolchain>
       </item>
       <item path="../../../Microchip/Transceivers/security.c"
-            ex="true"
-            overriding="false">
-        <C18>
-        </C18>
-        <C18-AS>
-        </C18-AS>
-        <C18-LD>
-        </C18-LD>
-        <C18LanguageToolchain>
-        </C18LanguageToolchain>
-      </item>
-      <item path="../../../Microchip/WirelessProtocols/Console.c"
             ex="true"
             overriding="false">
         <C18>
@@ -317,6 +314,16 @@
         <C18LanguageToolchain>
         </C18LanguageToolchain>
       </item>
+      <item path="../WirelessProtocols/Console.c" ex="true" overriding="false">
+        <C18>
+        </C18>
+        <C18-AS>
+        </C18-AS>
+        <C18-LD>
+        </C18-LD>
+        <C18LanguageToolchain>
+        </C18LanguageToolchain>
+      </item>
       <item path="../bsp_wireless_eval_board/BSP_PC32MX_WirelessEvalBoard.c"
             ex="true"
             overriding="false">
@@ -372,7 +379,7 @@
         <property key="enable-ou" value="true"/>
         <property key="enable-ow" value="true"/>
         <property key="extra-include-directories"
-                  value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA"/>
+                  value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA"/>
         <property key="optimization-master" value="Disable all"/>
         <property key="preprocessor-macros" value="SIMPLE_EXAMPLE"/>
         <property key="procedural-abstraction-passes" value="0"/>
@@ -449,7 +456,6 @@
                   value="Press to browse for a specific firmware version"/>
         <property key="ToolFirmwareOption.UseLatestFirmware" value="true"/>
         <property key="debugoptions.useswbreakpoints" value="true"/>
-        <property key="firmware.download.all" value="false"/>
         <property key="hwtoolclock.frcindebug" value="false"/>
         <property key="hwtoolclock.instructionspeed" value="4"/>
         <property key="hwtoolclock.units" value="mips"/>
@@ -959,7 +965,7 @@
         <targetPluginBoard></targetPluginBoard>
         <platformTool>RealICEPlatformTool</platformTool>
         <languageToolchain>C18</languageToolchain>
-        <languageToolchainVersion>3.46</languageToolchainVersion>
+        <languageToolchainVersion></languageToolchainVersion>
         <platform>3</platform>
       </toolsSet>
       <packs>
@@ -1011,7 +1017,7 @@
           <property key="enable-ou" value="true"/>
           <property key="enable-ow" value="true"/>
           <property key="extra-include-directories"
-                    value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA;"/>
+                    value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA;"/>
           <property key="optimization-master" value="Custom"/>
           <property key="preprocessor-macros" value="SIMPLE_EXAMPLE"/>
           <property key="procedural-abstraction-passes" value="0"/>
@@ -1063,7 +1069,7 @@
         <property key="enable-ou" value="false"/>
         <property key="enable-ow" value="true"/>
         <property key="extra-include-directories"
-                  value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA"/>
+                  value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA"/>
         <property key="optimization-master" value="Debug friendly"/>
         <property key="preprocessor-macros" value="MIWI_DEMO_KIT"/>
         <property key="procedural-abstraction-passes" value="0"/>
@@ -1591,7 +1597,7 @@
         <targetDevice>PIC32MX695F512L</targetDevice>
         <targetHeader></targetHeader>
         <targetPluginBoard></targetPluginBoard>
-        <platformTool>RealICEPlatformTool</platformTool>
+        <platformTool></platformTool>
         <languageToolchain>C32</languageToolchain>
         <languageToolchainVersion>2.02</languageToolchainVersion>
         <platform>3</platform>
@@ -1625,7 +1631,7 @@
         <makeCustomizationEnableLongLines>false</makeCustomizationEnableLongLines>
         <makeCustomizationNormalizeHexFile>false</makeCustomizationNormalizeHexFile>
       </makeCustomizationType>
-      <item path="../../../Microchip/Common/TimeDelay.c" ex="false" overriding="true">
+      <item path="../../../Microchip/Common/TimeDelay.c" ex="true" overriding="true">
         <C32>
         </C32>
         <C32-AS>
@@ -1636,6 +1642,26 @@
         </C32Global>
       </item>
       <item path="../BSP_MiWiDemoBd.c" ex="true" overriding="false">
+        <C32>
+        </C32>
+        <C32-AS>
+        </C32-AS>
+        <C32-LD>
+        </C32-LD>
+        <C32Global>
+        </C32Global>
+      </item>
+      <item path="../Demo - Copy.c" ex="true" overriding="false">
+        <C32>
+        </C32>
+        <C32-AS>
+        </C32-AS>
+        <C32-LD>
+        </C32-LD>
+        <C32Global>
+        </C32Global>
+      </item>
+      <item path="../Demo.c" ex="true" overriding="false">
         <C32>
         </C32>
         <C32-AS>
@@ -1673,7 +1699,7 @@
         <property key="enable-unroll-loops" value="false"/>
         <property key="exclude-floating-point" value="false"/>
         <property key="extra-include-directories"
-                  value="../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols;..\"/>
+                  value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols"/>
         <property key="generate-16-bit-code" value="false"/>
         <property key="isolate-each-function" value="false"/>
         <property key="make-warnings-into-errors" value="false"/>
@@ -1726,7 +1752,7 @@
         <property key="warn-section-align" value="false"/>
       </C32-LD>
       <C32Global>
-        <property key="legacy-libc" value="true"/>
+        <property key="legacy-libc" value="false"/>
       </C32Global>
       <ICD3PlatformTool>
         <property key="AutoSelectMemRanges" value="auto"/>
@@ -2263,7 +2289,7 @@
         <targetPluginBoard></targetPluginBoard>
         <platformTool>RealICEPlatformTool</platformTool>
         <languageToolchain>C18</languageToolchain>
-        <languageToolchainVersion>3.46</languageToolchainVersion>
+        <languageToolchainVersion></languageToolchainVersion>
         <platform>3</platform>
       </toolsSet>
       <packs>
@@ -2315,7 +2341,7 @@
           <property key="enable-ou" value="true"/>
           <property key="enable-ow" value="true"/>
           <property key="extra-include-directories"
-                    value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA;"/>
+                    value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA;"/>
           <property key="optimization-master" value="Custom"/>
           <property key="preprocessor-macros" value="SIMPLE_EXAMPLE"/>
           <property key="procedural-abstraction-passes" value="0"/>
@@ -2433,7 +2459,7 @@
         <property key="enable-ou" value="true"/>
         <property key="enable-ow" value="true"/>
         <property key="extra-include-directories"
-                  value="..;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/Transceivers/MRF24J40;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/WirelessProtocols/MiWiPRO;../../../Microchip/Include/Transceivers/MRF49XA"/>
+                  value="..;../WirelessProtocols;../WirelessProtocols/MiWiPRO;../Transceivers;../Transceivers/MRF24J40;../C:/Program Files/Microchip/MCC18/h;../../../../Microchip/Include;../../../Microchip/Include/Transceivers;../../../Microchip/Include/WirelessProtocols/P2P;../../../Microchip/Include/WirelessProtocols;../../../Microchip/Include;../../../Microchip/Include/WirelessProtocols/MiWi;../../../Microchip/Include/Transceivers/MRF89XA;../../../Microchip/Include/Transceivers/MRF49XA"/>
         <property key="optimization-master" value="Disable all"/>
         <property key="preprocessor-macros" value=""/>
         <property key="procedural-abstraction-passes" value="0"/>

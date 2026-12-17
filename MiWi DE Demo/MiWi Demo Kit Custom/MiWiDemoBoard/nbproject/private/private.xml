@@ -3,19 +3,6 @@
     <editor-bookmarks xmlns="http://www.netbeans.org/ns/editor-bookmarks/1"/>
     <editor-bookmarks xmlns="http://www.netbeans.org/ns/editor-bookmarks/2" lastBookmarkId="7">
         <file>
-            <url>file:/C:/mla_v2013-06-15/Microchip/Transceivers/MRF24J40/MRF24J40.c</url>
-            <bookmark id="3">
-                <name/>
-                <line>767</line>
-                <key/>
-            </bookmark>
-            <bookmark id="4">
-                <name/>
-                <line>1181</line>
-                <key/>
-            </bookmark>
-        </file>
-        <file>
             <url>file:/C:/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/TempDemo.c</url>
             <bookmark id="6">
                 <name/>
@@ -46,15 +33,39 @@
                 <key/>
             </bookmark>
         </file>
+        <file>
+            <url>file:/C:/mla_v2013-06-15/Microchip/Transceivers/MRF24J40/MRF24J40.c</url>
+            <bookmark id="3">
+                <name/>
+                <line>767</line>
+                <key/>
+            </bookmark>
+            <bookmark id="4">
+                <name/>
+                <line>1181</line>
+                <key/>
+            </bookmark>
+        </file>
     </editor-bookmarks>
     <open-files xmlns="http://www.netbeans.org/ns/projectui-open-files/2">
         <group>
-            <file>file:/C:/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/DemoCustom.c</file>
-            <file>file:/C:/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/TempDemo.c</file>
-            <file>file:/C:/mla_v2013-06-15/Microchip/WirelessProtocols/MiWiPRO/MiWiPRO.c</file>
-            <file>file:/C:/mla_v2013-06-15/Microchip/Include/WirelessProtocols/NVM.h</file>
-            <file>file:/C:/mla_v2013-06-15/Microchip/WirelessProtocols/NVM.c</file>
-            <file>file:/C:/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/BSP_MiWiDemoBd.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/MiWiPRO/ConfigMiWiPRO.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/SymbolTime.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/MSPI.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/ConfigApp.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/SymbolTime.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/Transceivers/MRF24J40/MRF24J40.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/bsp_wireless_eval_board/BSP_PC32MX_WirelessEvalBoard.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/HardwareProfile.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/DemoCustom.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/bsp_wireless_eval_board/SelfTestMode.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/bsp_wireless_eval_board/BSP_PC32MX_WirelessEvalBoard.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/definitions.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/Transceivers/MRF24J40/ConfigMRF24J40.h</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/TempDemo.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/MSPI.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/WirelessProtocols/MiWiPRO/MiWiPRO.c</file>
+            <file>file:/C:/Microchip/mla_v2013-06-15/MiWi%20DE%20Demo/MiWi%20Demo%20Kit%20Custom/TempDemo.h</file>
         </group>
     </open-files>
 </project-private>

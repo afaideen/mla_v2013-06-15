@@ -17,6 +17,9 @@
 #include "MAC_EEProm.h"
 #include "definitions.h"
 #include "NVM.h"
+#if defined(__PIC32MX__)
+#include <peripheral/reset.h>
+#endif
 
 
 extern BYTE         currentChannel;
@@ -94,13 +97,203 @@ BYTE Rejoin = 0;
 static MIWI_TICK heartbeatFirstFailTick = {0};//{ .Val = 0 };
 static BOOL heartbeatTimeoutActive = FALSE;
 
+#if defined(__PIC32MX__) && defined(MRF24J40)
+    static MIWI_TICK lastRxReport = {0};
+    static DWORD appProcessed = 0;
+    static MRF24J40_RX_STATS rxStatsSnapshot;
+#ifdef MIWI_PRO_ASYNC_TX
+    static MIWI_ASYNC_TX_STATS txStatsSnapshot;
+#endif
+#if defined(ENABLE_CONSOLE)
+    static char rxReport[1024];
+    static WORD rxReportPos = 0;
+#endif
+#endif
+#if defined(__PIC32MX__) && defined(MRF24J40)
+/* Only foreground code produces/consumes this queue; the ISR owns the MAC
+ * FIFO, not these slots. Copy metadata and pointed-to bytes before releasing
+ * the underlying MAC bank. A full app queue applies backpressure to the MAC.
+ */
+typedef struct
+{
+    RECEIVED_MESSAGE message;
+    BYTE payload[RX_BUFFER_SIZE];
+    BYTE source[MY_ADDRESS_LENGTH];
+} APP_RX_SLOT;
+
+static APP_RX_SLOT appRxQueue[APP_RX_QUEUE_DEPTH];
+static BYTE appRxHead, appRxTail, appRxCount, appRxPeak;
+static DWORD appRxEnqueued, appRxDequeued, appRxInvalid, appRxFullPasses;
+RECEIVED_MESSAGE appRxMessage;
+
+void APP_RX_Pump(void)
+{
+    BYTE budget, i, sourceLength;
+    APP_RX_SLOT *slot;
+
+    /* Bounded work per pass, even if RF traffic never stops. */
+    for (budget = 0; budget < APP_RX_QUEUE_DEPTH; ++budget)
+    {
+        if (appRxCount == APP_RX_QUEUE_DEPTH)
+        {
+            ++appRxFullPasses;
+            break;
+        }
+        if (!MiApp_MessageAvailable())
+            break;
+
+        if (rxMessage.Payload == NULL || rxMessage.PayloadSize == 0 ||
+            rxMessage.PayloadSize > RX_BUFFER_SIZE ||
+            (rxMessage.flags.bits.srcPrsnt && rxMessage.SourceAddress == NULL))
+        {
+            ++appRxInvalid;
+            MiApp_DiscardMessage();
+            continue;
+        }
+
+        slot = &appRxQueue[appRxTail];
+        slot->message = rxMessage;
+        for (i = 0; i < rxMessage.PayloadSize; ++i)
+            slot->payload[i] = rxMessage.Payload[i];
+        slot->message.Payload = slot->payload;
+        slot->message.SourceAddress = NULL;
+        if (rxMessage.flags.bits.srcPrsnt)
+        {
+            sourceLength = rxMessage.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH;
+            for (i = 0; i < sourceLength; ++i)
+                slot->source[i] = rxMessage.SourceAddress[i];
+            slot->message.SourceAddress = slot->source;
+        }
+
+        MiApp_DiscardMessage();
+        if (++appRxTail == APP_RX_QUEUE_DEPTH)
+            appRxTail = 0;
+        ++appRxCount;
+        ++appRxEnqueued;
+        if (appRxCount > appRxPeak)
+            appRxPeak = appRxCount;
+    }
+}
+
+BOOL APP_RX_MessageAvailable(void)
+{
+    APP_RX_Pump();
+    if (appRxCount == 0)
+        return FALSE;
+    appRxMessage = appRxQueue[appRxHead].message;
+    return TRUE;
+}
+
+void APP_RX_DiscardMessage(void)
+{
+    if (appRxCount == 0)
+        return;
+    if (++appRxHead == APP_RX_QUEUE_DEPTH)
+        appRxHead = 0;
+    --appRxCount;
+    ++appRxDequeued;
+    /* Do not touch the MAC queue here: this message is an owned copy. */
+    appRxMessage.Payload = NULL;
+    appRxMessage.SourceAddress = NULL;
+    appRxMessage.PayloadSize = 0;
+}
+
+void APP_RX_RecordPacket(void)
+{
+    ++appProcessed;
+}
+
+void APP_RX_DiagnosticsTask(void)
+{
+#ifdef MIWI_PRO_ASYNC_TX
+        if (!MRF24J40_SpiFaultActive())
+            MiWiPRO_DirectTxTask();
+#endif
+        if (DelayMsAsyn(&lastRxReport, 5000))
+        {
+            MRF24J40_GetRxStats(&rxStatsSnapshot);
+#if defined(ENABLE_CONSOLE)
+            /* Only prepare a new line if the previous line has drained. */
+            if (rxReport[rxReportPos] == '\0')
+            {
+                sprintf(rxReport, "[RX] irq=%lu ok=%lu full=%lu len=%lu sec=%lu free=%lu app=%lu q=%u peak=%u rxTicks=%lu aq=%u ap=%u ain=%lu aout=%lu abad=%lu afull=%lu\r\n",
+                    (unsigned long)rxStatsSnapshot.rxInterrupts,
+                    (unsigned long)rxStatsSnapshot.accepted,
+                    (unsigned long)rxStatsSnapshot.fullDrops,
+                    (unsigned long)rxStatsSnapshot.lengthDrops,
+                    (unsigned long)rxStatsSnapshot.securityDrops,
+                    (unsigned long)rxStatsSnapshot.released,
+                    (unsigned long)appProcessed,
+                    (unsigned int)rxStatsSnapshot.queued,
+                    (unsigned int)rxStatsSnapshot.highWater,
+                    (unsigned long)rxStatsSnapshot.maxRxTicks,
+                    (unsigned int)appRxCount,
+                    (unsigned int)appRxPeak,
+                    (unsigned long)appRxEnqueued,
+                    (unsigned long)appRxDequeued,
+                    (unsigned long)appRxInvalid,
+                    (unsigned long)appRxFullPasses);
+                /* Core counter runs at SYSCLK/2 (32 MHz at 64 MHz SYSCLK). */
+                sprintf(rxReport + strlen(rxReport),
+                    "[SPI] fast=%u isrMax=%lu rxMax=%lu rxAvg=%lu fifoMax=%lu pauseMax=%lu samples=%lu (core ticks)\r\n",
+#if defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && MRF24J40_FAST_RX_SPI
+                    1u,
+#else
+                    0u,
+#endif
+                    (unsigned long)rxStatsSnapshot.coreIsrMax,
+                    (unsigned long)rxStatsSnapshot.coreRxMax,
+                    (unsigned long)(rxStatsSnapshot.coreRxSamples ?
+                        rxStatsSnapshot.coreRxTotal / rxStatsSnapshot.coreRxSamples : 0),
+                    (unsigned long)rxStatsSnapshot.coreFifoMax,
+                    (unsigned long)rxStatsSnapshot.corePauseMax,
+                    (unsigned long)rxStatsSnapshot.coreRxSamples);
+                sprintf(rxReport + strlen(rxReport),
+                    "[FAULT] tx=%lu rx=%lu ov=%lu bus=%lu abort=%lu ok=%lu fail=%lu resets=%lu state=%u\r\n",
+                    (unsigned long)rxStatsSnapshot.spiTxTimeouts,
+                    (unsigned long)rxStatsSnapshot.spiRxTimeouts,
+                    (unsigned long)rxStatsSnapshot.spiOverflows,
+                    (unsigned long)rxStatsSnapshot.spiBusBusy,
+                    (unsigned long)rxStatsSnapshot.spiFrameAborts,
+                    (unsigned long)rxStatsSnapshot.spiRecoveries,
+                    (unsigned long)rxStatsSnapshot.spiRecoveryFailures,
+                    (unsigned long)rxStatsSnapshot.spiRadioResets,
+                    (unsigned int)rxStatsSnapshot.spiFault);
+#ifdef MIWI_PRO_ASYNC_TX
+                MiWiPRO_GetDirectTxStats(&txStatsSnapshot);
+                sprintf(rxReport + strlen(rxReport),
+                    "[TX] tq=%u tp=%u ts=%u tin=%lu tok=%lu mf=%lu mt=%lu at=%lu rej=%lu retry=%lu stale=%lu\r\n",
+                    (unsigned int)txStatsSnapshot.queued,
+                    (unsigned int)txStatsSnapshot.peak,
+                    (unsigned int)txStatsSnapshot.state,
+                    (unsigned long)txStatsSnapshot.queuedTotal,
+                    (unsigned long)txStatsSnapshot.delivered,
+                    (unsigned long)txStatsSnapshot.macFailed,
+                    (unsigned long)txStatsSnapshot.macTimeout,
+                    (unsigned long)txStatsSnapshot.ackTimeout,
+                    (unsigned long)txStatsSnapshot.rejected,
+                    (unsigned long)txStatsSnapshot.retries,
+                    (unsigned long)txStatsSnapshot.stale);
+#endif
+                rxReportPos = 0;
+            }
+#endif
+        }
+#if defined(ENABLE_CONSOLE)
+        /* Never wait for UART: drain at most one character per main pass. */
+        if (rxReport[rxReportPos] != '\0' && (U2MODE & 0x8000u) && !U2STAbits.UTXBF)
+            U2TXREG = rxReport[rxReportPos++];
+#endif
+}
+#endif
+
 /*** Main Application Entry ***/
 void main(void)
 {
     uint32_t timestamp;
     BOOL lastView = 0xFF;
     BOOL showTimeView = FALSE;
-    MIWI_TICK t_cycle = 0;
+    MIWI_TICK t_cycle = {0};
     BYTE sec;
     BYTE lastSec = 0xFF;
     rtccTimeDate time;
@@ -108,17 +301,20 @@ void main(void)
     static BOOL menuActive = FALSE;
     static MENU_OPTION menuIndex = MENU_TEMP_DEMO;  // persists across main loop
     static MENU_OPTION selectedMenu = MENU_TEMP_DEMO;
-    static MIWI_TICK lastHeartbeatTick = 0;
     static BOOL networkJoined = FALSE;
 	APP_STATE state = APP_STATE_INIT;
-    BYTE result, i;
+    BYTE sw, i;
     MIWI_TICK now, t1_rtcc;
-    MIWI_TICK t_rtcc = 0; 
-    MIWI_TICK sw1_timer, sw2_timer;
+    MIWI_TICK t_rtcc = {0};
     BOOL res;
 	BOOL useStoredNetwork = FALSE;
     
     BYTE pktType;
+    BYTE payloadLength;
+    BYTE sourceLength;
+    BYTE copyIndex;
+    BYTE packetPayload[RX_BUFFER_SIZE];
+    BYTE packetSource[MY_ADDRESS_LENGTH];
     
 
 	// Board and LCD initialization
@@ -126,6 +322,9 @@ void main(void)
 	LCDInit();
 	InitSymbolTimer();
     NVMInit();
+#if defined(__PIC32MX__)
+    RTCC_Init();
+#endif
     
 	LED0 = 0;
 	LED1 = 0;
@@ -178,8 +377,9 @@ void main(void)
         DelayMs(500);
 #if defined(__18CXX)
         Reset(); // PIC18 family
+#elif defined(__PIC32MX__)
+        SoftReset();
 #else
-        // For PIC24, PIC32, etc: use software reset
         __asm__ volatile ("reset");
 #endif
         while (1); // Should not reach here, just in case
@@ -187,38 +387,61 @@ void main(void)
     
 	while (state != APP_STATE_EXIT)
 	{
+#if defined(__PIC32MX__) && defined(MRF24J40)
+        if (!MRF24J40_SpiRecoveryTask())
+        {
+            APP_RX_DiagnosticsTask();
+            continue;
+        }
+#endif
 
         if(networkJoined)
         {
             Nop();
-            if(MiApp_MessageAvailable())
+            if(APP_RX_MessageAvailable())
             {   
-                Nop();
-                MiApp_DiscardMessage();
-                pktType = rxMessage.Payload[0];
+                /* Copy before releasing the application slot. Reply APIs can poll the stack. */
+                payloadLength = appRxMessage.PayloadSize;
+                sourceLength = 0;
+                if (appRxMessage.flags.bits.srcPrsnt && appRxMessage.SourceAddress != NULL)
+                    sourceLength = appRxMessage.flags.bits.altSrcAddr ? 2 : MY_ADDRESS_LENGTH;
+                if (payloadLength > 0 && payloadLength <= sizeof(packetPayload))
+                {
+                    for (copyIndex = 0; copyIndex < payloadLength; copyIndex++)
+                        packetPayload[copyIndex] = appRxMessage.Payload[copyIndex];
+                    for (copyIndex = 0; copyIndex < sourceLength; copyIndex++)
+                        packetSource[copyIndex] = appRxMessage.SourceAddress[copyIndex];
+                }
+                else
+                    payloadLength = 0;
+                APP_RX_DiscardMessage();
+                if (payloadLength != 0)
+                {
+                pktType = packetPayload[0];
+                APP_RX_RecordPacket();
                 
                 // Expecting: [0]=CMD, [1]=PANID_LSB, [2]=PANID_MSB, [3]=CHANNEL,
                 //            [4]=SHORT_LSB, [5]=SHORT_MSB, [6]=ROLE, [7]=SECURITY
-                if (pktType == CONFIG_PKT)
+                if (pktType == CONFIG_PKT && payloadLength >= 8)
                 {
-                    processConfigPKT();
+                    processConfigPayload(packetPayload);
                     LCDDisplay((char *)"Set config", 0, 0);
                     
                 }
-                else if (pktType == REQCONFIG_PKT)
+                else if (pktType == REQCONFIG_PKT && sourceLength == 2)
                 {
-                    sendReplyConfigPKT();
+                    sendReplyConfigTo(packetSource);
                     LCDDisplay((char *)"Read config", 0, 0);
                     
                 }
-                else if (pktType == RTCCTIME_PKT)
+                else if (pktType == RTCCTIME_PKT && payloadLength >= 5)
                 {
                     // Extract timestamp (bytes 1-4)
                     timestamp = 
-                        ((uint32_t)rxMessage.Payload[1] << 24) |
-                        ((uint32_t)rxMessage.Payload[2] << 16) |
-                        ((uint32_t)rxMessage.Payload[3] << 8)  |
-                        ((uint32_t)rxMessage.Payload[4]);
+                        ((uint32_t)packetPayload[1] << 24) |
+                        ((uint32_t)packetPayload[2] << 16) |
+                        ((uint32_t)packetPayload[3] << 8)  |
+                        ((uint32_t)packetPayload[4]);
 
                     // Call a function to set the RTCC
                     RTCC_SetFromMiWiTimestamp(timestamp);
@@ -226,26 +449,23 @@ void main(void)
                    
 
                 }
-                else if (pktType == PING_PKT)
+                else if (pktType == PING_PKT && sourceLength == 2)
                 {
                     // Send PONG reply to sender
-                    sendPONGPKT();
+                    sendPONGTo(packetSource);
                     LCDDisplay((char *)"Ping? Pong!", 0, 0);                    
                     
                 }
-                lastHeartbeatTick = MiWi_TickGet();
-                while(!DelayMsAsyn(&lastHeartbeatTick, 500))
-                {
-                    MiWiPROTasks();
-                }
-                Nop();
+                } /* valid copied payload */
             }
 
             Nop();
 
         }
 
-		switch (state)
+        if (networkJoined)
+            APP_RX_DiagnosticsTask();
+        switch (state)
 		{
 			case APP_STATE_INIT:
 				App_ShowSplash(500);
@@ -274,8 +494,6 @@ void main(void)
 //                        state = APP_STATE_CHANNEL_SELECT;
 //                    } else {
                     state = APP_STATE_MENU;
-                    sw1_timer = MiWi_TickGet();
-                    sw2_timer = MiWi_TickGet();
 //                    }   
 				} else {
                     
@@ -303,8 +521,6 @@ void main(void)
 			case APP_STATE_WAIT_FOR_CONNECTION:
 				App_WaitForConnection();
 				state = APP_STATE_MENU;
-                sw1_timer = MiWi_TickGet();
-                sw2_timer = MiWi_TickGet();
 				break;
 
 			case APP_STATE_MENU:
@@ -346,9 +562,8 @@ void main(void)
                         ShowMenuText(menuIndex);
                     }
                 }
-//                result = ButtonPressed();
-//                if (result == SW1)                 
-                if (SW_Pressed(&PORTB, 1, &sw1_timer, 350))
+                sw = ButtonPressed();
+                if (sw == SW1)
                 {
                     selectedMenu = menuIndex;
                     menuActive = FALSE;
@@ -360,8 +575,7 @@ void main(void)
                         default:              state = APP_STATE_EXIT; break;
                     }
                 } 
-//                else if (result == SW2) 
-                if (SW_Pressed(&PORTB, 2, &sw1_timer, 350))
+                else if (sw == SW2)
                 {
                     menuIndex = (menuIndex + 1) % MENU_COUNT;
                     ShowMenuText(menuIndex);
@@ -492,7 +706,6 @@ static BOOL App_NetworkSetup(void)
     BOOL networkJoined = FALSE;
     DWORD scanChannelBitmap;
     BYTE buf1[17], buf2[17];
-    MIWI_TICK sw1_timer, sw2_timer;
 
 create_or_join: 
     LCDErase();
@@ -500,15 +713,12 @@ create_or_join:
     sprintf((char *)&(LCDText[16]), (const far rom char *)"SW2: Join Ntwk  ");
     LCDUpdate();
     DelayMs(50);
-    sw1_timer = MiWi_TickGet();
-    sw2_timer = MiWi_TickGet();
     while (!networkJoined)
     {
 
-//        sw = ButtonPressed();
 
-//        if (sw == SW1) // Create network
-        if (SW_Pressed(&PORTB, 1, &sw1_timer, 350))
+        sw = ButtonPressed();
+        if (sw == SW1)
         {
             LCDErase();
             sprintf((char *)LCDText, (const far rom char *)"Creating Network");
@@ -533,8 +743,7 @@ create_or_join:
             }
             networkJoined = TRUE;
         }
-//        else if (sw == SW2) // Join network
-        else if (SW_Pressed(&PORTB, 2, &sw2_timer, 350))
+        else if (sw == SW2)
         {
 	        BYTE scanresult = 0, j, k;
 	        BOOL joined = FALSE;
@@ -592,13 +801,10 @@ create_or_join:
 			                ActiveScanResults[j].PANID.v[0]);
 			        sprintf((char *)&(LCDText[16]), (const far rom char *)"SW2: Additional");
 			        LCDUpdate();
-                    sw1_timer = MiWi_TickGet();
-                    sw2_timer = MiWi_TickGet();
 			        while(1)
 			        {
-//				        BYTE switch_val = ButtonPressed();
-//				        if(switch_val == SW1)
-                        if (SW_Pressed(&PORTB, 1, &sw1_timer, 350))
+                        sw = ButtonPressed();
+                        if (sw == SW1)
 				        {
 					        // Check if PANID has multiple coordinators
 					        BYTE CoordCount = 0, nodeIndex = 0, count = 0, Status;
@@ -626,21 +832,17 @@ create_or_join:
 								        sprintf((char *)&(LCDText[16]), (const far rom char *)"SW2: Additional");
 								        LCDUpdate();
 								        nodeIndex = k;
-                                        sw1_timer = MiWi_TickGet();
-                                        sw2_timer = MiWi_TickGet();
 								        while(1)
 								        {
-//									        BYTE addrBtn = ButtonPressed();
-//									        if(addrBtn == SW1)
-                                            if (SW_Pressed(&PORTB, 1, &sw1_timer, 350))
+                                            sw = ButtonPressed();
+                                            if (sw == SW1)
 									        {
 										        //Establish connection with nodeIndex
 										        j = nodeIndex;
 										        k = scanresult-1;
 										        break;
 									        }
-//									        else if(addrBtn == SW2)
-									        else if (SW_Pressed(&PORTB, 2, &sw2_timer, 350))
+									        else if (sw == SW2)
 									        {
 										        if((k == (scanresult - 1)) || (count == CoordCount))
 										        {
@@ -674,8 +876,7 @@ create_or_join:
 					        MiApp_BroadcastPacket(FALSE);
 					        break;
 				        }
-//				        else if(switch_val == SW2)
-                        else if (SW_Pressed(&PORTB, 2, &sw2_timer, 350))
+                        else if (sw == SW2)
 				        {
 					        if((scanresult-j-1) == 0)
 						        j = -1;
@@ -706,8 +907,8 @@ create_or_join:
 BOOL DelayMsAsyn(MIWI_TICK* tick1, unsigned long delayMs)
 {
     MIWI_TICK now = MiWi_TickGet();
-//    if(MiWi_TickGetDiff(now, tick1) > (MS_TO_TICKS(delayMs)))
-    if(MiWi_TickGetDiff(now, tick1) > (ONE_SECOND * delayMs/1000))
+    MIWI_TICK start = *tick1;
+    if(MiWi_TickGetDiff(now, start) > (ONE_SECOND * delayMs/1000))
     {
         *tick1 = MiWi_TickGet();
         return TRUE;
