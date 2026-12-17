@@ -42,6 +42,7 @@
 ********************************************************************/
 
 #include "RangeDemo.h"
+#include "TempDemo.h"
 
 #define TX_PKT_INTERVAL             1
 //#define DISPLAY_RSSI_INTERVAL       4
@@ -111,7 +112,7 @@ void RangeDemo(void)
     BYTE Pkt_Loss_Cnt = 0;
     MIWI_TICK tick1, tick2;
     BYTE switch_val;
-    BYTE pktCmd = 0;
+    APP_PACKET_EVENT event;
     
     // Patch variables for timeout logic
 //    static MIWI_TICK firstUnicastAttemptTick = 0;
@@ -194,57 +195,23 @@ void RangeDemo(void)
                     Run_Demo = FALSE;
 	                tick1 = MiWi_TickGet();
 				}
-			    if(MiApp_MessageAvailable())
-			    {
-				    if(rxMessage.Payload[0] == ACK_PKT)
-				    {
-					    Run_Demo = FALSE;
-					    LCDDisplay((char *)"ACK received.", 0, TRUE);
-                        DelayMs(500);
-
-					}
-                    if(End_Demo)
-                    {   Run_Demo = FALSE;
-                        LCDDisplay((char *)"End demo.", 0, TRUE);
-                        DelayMs(500);
-                    }
-
-				    MiApp_DiscardMessage();
-			    }
+                event = APP_PacketDispatchTask(APP_PACKET_RANGE_EXIT_WAIT, ConnectionEntry, NULL);
+                if (event == APP_PACKET_EVENT_ACK || event == APP_PACKET_EVENT_EXIT)
+                    Run_Demo = FALSE;
 		    }
 	    }
 
 
 
 	    // Check if Message Available
-    	if(MiApp_MessageAvailable())
-    	{
-            pktCmd = rxMessage.Payload[0];
-        	if(pktCmd == EXIT_PKT)
-        	{            	
-            	MiApp_FlushTx();
-    	        MiApp_WriteData(ACK_PKT);
-    	        MiApp_UnicastConnection(ConnectionEntry, FALSE);
-            	Run_Demo = FALSE;
-            	LCDBacklightON();
-                LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, TRUE);
-                LCDBacklightOFF();
-
-                
-            }
-            else if(rxMessage.Payload[0] == RANGE_PKT)
-            {
-            	// Get RSSI value from Recieved Packet
-            	rssi = rxMessage.PacketRSSI;
-        	    #if defined(MRF89XA)
-                    rssi = rssi<<1;
-                #endif
-        	    // Disguard the Packet so can recieve next
-        	   
-        	}
-        	
-            MiApp_DiscardMessage(); 
-    	}
+        event = APP_PacketDispatchTask(APP_PACKET_RANGE_DEMO, ConnectionEntry, &rssi);
+        if (event == APP_PACKET_EVENT_EXIT)
+        {
+            Run_Demo = FALSE;
+            LCDBacklightON();
+            LCDDisplay((char *)"   Exiting....     Range Demo  ", 0, TRUE);
+            LCDBacklightOFF();
+        }
         
         /*******************************************************************/
         // Read current tickcount
