@@ -1592,6 +1592,25 @@ void HandleSecurity(void);
     }
 
 #if defined(__PIC32MX__)
+    /* Same frame as SendMACPacket with a NULL destination and mode 0.
+     * SendPacketInternal copies the payload into the FIFO before returning. */
+    BOOL MRF24J40_StartBeaconRequest(BYTE command, BYTE channel)
+    {
+        MAC_TRANS_PARAM param;
+        BYTE payload[2];
+        payload[0] = command;
+        payload[1] = channel;
+        param.flags.Val = 0;
+        param.flags.bits.packetType = PACKET_TYPE_COMMAND;
+        param.flags.bits.broadcast = 1;
+        param.flags.bits.sourcePrsnt = 1;
+        param.altDestAddr = TRUE;
+        param.altSrcAddr = FALSE;
+        param.DestAddress = NULL;
+        param.DestPANID.Val = 0xFFFF;
+        return SendPacketInternal(param, payload, sizeof(payload), TRUE);
+    }
+
     BOOL MRF24J40_StartAsyncTx(BYTE *destination, WORD_VAL pan, BOOL secure,
                               BYTE packetType, BYTE *payload, BYTE length)
     {

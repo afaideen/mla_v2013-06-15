@@ -89,6 +89,9 @@ static void App_ShowSplash(unsigned int delay);
 static void App_ChannelSelect(void);
 static BOOL App_SetChannel(BYTE channel);
 static BOOL App_NetworkSetup(void);
+#ifdef MIWI_PRO_ASYNC_TX
+static BOOL scanPending, waitForRescan;
+#endif
 /* Connection settle is a timed main-loop state. */
 static void App_ShowNodeInfo(void);
 static void ShowMenuText(MENU_OPTION menuIndex);
@@ -540,6 +543,10 @@ void main(void)
 					connectionWait = MiWi_TickGet();
 					state = APP_STATE_WAIT_FOR_CONNECTION;
 				}
+#ifdef MIWI_PRO_ASYNC_TX
+                else if (scanPending || waitForRescan)
+                    break;
+#endif
 				else
                 {
                     #if defined(NVM_FAULT_ENABLED)
@@ -769,10 +776,34 @@ static BOOL App_SetChannel(BYTE channel)
 // 3. Network setup: create or join
 static BOOL App_NetworkSetup(void)
 {              
-    BYTE sw, selBtn;
-    BOOL networkJoined = FALSE;
+    BYTE sw, scanresult = 0, j, k;
+    BOOL networkJoined = FALSE, joined = FALSE;
     DWORD scanChannelBitmap;
-    BYTE buf1[17], buf2[17];
+#ifdef MIWI_PRO_ASYNC_TX
+    if (waitForRescan)
+    {
+        if (ButtonPressed() != SW2) return FALSE;
+        waitForRescan = FALSE;
+        goto start_scan;
+    }
+    if (scanPending)
+    {
+        MIWI_SCAN_STATUS status;
+        /* No network owns these frames yet. Service one stack pass,
+         * including beacon parsing and EEPROM progress, per main loop. */
+        if (MiApp_MessageAvailable()) MiApp_DiscardMessage();
+        status = MiWiPRO_ScanTask(&scanresult);
+        APP_RX_DiagnosticsTask();
+        if (status == MIWI_SCAN_BUSY) return FALSE;
+        scanPending = FALSE;
+        if (status != MIWI_SCAN_DONE)
+        {
+            LCDDisplay((char *)"Scan failed", 0, 250);
+            return FALSE;
+        }
+        goto select_network;
+    }
+#endif
 
 create_or_join: 
     LCDErase();
@@ -807,33 +838,25 @@ create_or_join:
         }
         else if (sw == SW2)
         {
-	        BYTE scanresult = 0, j, k;
-	        BOOL joined = FALSE;
-            
-
-	        LCDDisplay((char *)"  Scanning for    Networks....", 0, 250);
-	        LCDDisplay((char *)"Please Select   Network to Join ", 0, 250);
-
+#ifdef MIWI_PRO_ASYNC_TX
+start_scan:
+#endif
+            LCDDisplay((char *)"  Scanning for    Networks....", 0, 0);
 	        #if defined(NVM_FAULT_ENABLED)
                 if (!MiApp_ProtocolInit(FALSE)) return FALSE;
             #else
                 MiApp_ProtocolInit(FALSE);
             #endif
 
-	        // Calculate channel bitmap for current myChannel (matches Demo.c)
-	        scanChannelBitmap = 0;
-	        if(myChannel < 8)
-		        scanChannelBitmap = (0x00000001 << myChannel);
-	        else if(myChannel < 16)
-		        scanChannelBitmap = (0x00000100 << (myChannel-8));
-	        else if(myChannel < 24)
-		        scanChannelBitmap = (0x00010000 << (myChannel-16));
-	        else
-		        scanChannelBitmap = (0x01000000 << (myChannel-24));
-
-//	        scanresult = MiApp_SearchConnection(10, scanChannelBitmap);
-	        scanresult = MiApp_SearchConnection(11, scanChannelBitmap);
-
+            if (myChannel >= 32) return FALSE;
+            scanChannelBitmap = (DWORD)1 << myChannel;
+#ifdef MIWI_PRO_ASYNC_TX
+            scanPending = MiWiPRO_ScanStart(11, scanChannelBitmap);
+            return FALSE; /* Main loop distinguishes pending from failure. */
+select_network:
+#else
+            scanresult = MiApp_SearchConnection(11, scanChannelBitmap);
+#endif
 	        if(scanresult > 0)
 	        {
 		        for(j = 0; j < scanresult; j++)
@@ -958,9 +981,13 @@ create_or_join:
 	        else
 	        {
 		        LCDDisplay((char *)"No Network FoundSW2: Re-Scan", 0, 100);
-		        // Wait for user to press SW2 to rescan
-		        while (ButtonPressed() != SW2);
-		        goto create_or_join; // Jump back to top
+#ifdef MIWI_PRO_ASYNC_TX
+                waitForRescan = TRUE;
+                return FALSE;
+#else
+                while (ButtonPressed() != SW2);
+                goto create_or_join;
+#endif
 	        }
         }
 

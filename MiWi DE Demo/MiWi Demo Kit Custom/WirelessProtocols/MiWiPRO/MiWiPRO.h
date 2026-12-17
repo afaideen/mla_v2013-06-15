@@ -129,6 +129,18 @@ BOOL MiWiPRO_QueueUnicast(BYTE index, BOOL secure, const BYTE *payload, BYTE len
 BOOL MiWiPRO_QueueDirect(BYTE index, BOOL secure, const BYTE *payload, BYTE length);
 void MiWiPRO_DirectTxTask(void);
 void MiWiPRO_GetDirectTxStats(MIWI_ASYNC_TX_STATS *stats);
+
+/* Foreground, unassociated radio only. Service RX between task calls.
+ * After cancel, keep polling until terminal status (TX must be drained).
+ * ActiveScanResults is valid only on DONE, until the next search. */
+typedef enum
+{
+    MIWI_SCAN_IDLE, MIWI_SCAN_BUSY, MIWI_SCAN_DONE,
+    MIWI_SCAN_CANCELLED, MIWI_SCAN_FAILED
+} MIWI_SCAN_STATUS;
+BOOL MiWiPRO_ScanStart(BYTE duration, DWORD channels);
+void MiWiPRO_ScanCancel(void);
+MIWI_SCAN_STATUS MiWiPRO_ScanTask(BYTE *count);
 #endif
 BYTE findNextNetworkEntry(void);
 void ClearNetworkTable(void);

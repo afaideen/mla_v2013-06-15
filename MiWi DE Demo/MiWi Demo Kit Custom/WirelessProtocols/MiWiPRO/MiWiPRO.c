@@ -217,6 +217,14 @@
     WORD_VAL AcknowledgementAddr;
     BYTE MiWiPROSeqNum;
 #ifdef MIWI_PRO_ASYNC_TX
+    static struct
+    {
+        MIWI_SCAN_STATUS status;
+        DWORD remaining;
+        MIWI_TICK started;
+        BYTE home, duration;
+        BOOL transmitting, cancel, restorePending;
+    } activeScan;
     #define DIRECT_TX_IDLE 0
     #define DIRECT_TX_MAC  1
     #define DIRECT_TX_ACK  2
@@ -1836,6 +1844,12 @@ ASSIGN_COORDINATOR_SHORT_ADDRESS:
                         #endif
 
 
+                        if (MACRxPacket.PayloadLen < rxIndex + 6 + ADDITIONAL_NODE_ID_SIZE)
+                            break;
+#if defined(IEEE_802_15_4)
+                        if (!MACRxPacket.flags.bits.sourcePrsnt || MACRxPacket.SourceAddress == NULL)
+                            break;
+#endif
                         if(MACRxPacket.Payload[rxIndex+4] != MIWI_PRO_PROTOCOL_ID)
                         {
                             #if defined(NWK_ROLE_END_DEVICE)
@@ -4852,6 +4866,7 @@ EndOfSearchLoop:
         #endif
         MiWiPROStateMachine.Val = 0;
 #ifdef MIWI_PRO_ASYNC_TX
+        activeScan.status = MIWI_SCAN_IDLE;
         directHead = directTail = directCount = directState = 0;
         macOldest = macCount = 0;
         macDrops = 0;
@@ -5228,6 +5243,112 @@ void MiApp_ConnectionMode(INPUT BYTE Mode)
     
 
 
+#ifdef MIWI_PRO_ASYNC_TX
+BOOL MiWiPRO_ScanStart(BYTE duration, DWORD channels)
+{
+    BYTE i;
+    channels &= FULL_CHANNEL_MAP;
+    if (!channels || duration < 1 || duration > 14 ||
+        activeScan.status == MIWI_SCAN_BUSY || MiWiPROStateMachine.bits.searchingForNetwork ||
+        MiWiPROStateMachine.bits.memberOfNetwork || directCount || MRF24J40_SpiFaultActive())
+        return FALSE;
+#if defined(ENABLE_INDIRECT_MESSAGE)
+    if (asyncIndirectActive != 0xFF || asyncIndirectPending != 0xFF)
+        return FALSE;
+#endif
+    activeScan.home = currentChannel;
+    activeScan.duration = duration;
+    activeScan.remaining = channels;
+    activeScan.restorePending = activeScan.cancel = activeScan.transmitting = FALSE;
+    ActiveScanResultIndex = 0;
+    for (i = 0; i < ACTIVE_SCAN_RESULT_SIZE; ++i)
+        ActiveScanResults[i].Channel = 0xFF;
+    activeScan.status = MIWI_SCAN_BUSY;
+    return TRUE;
+}
+
+void MiWiPRO_ScanCancel(void)
+{
+    if (activeScan.status == MIWI_SCAN_BUSY)
+        activeScan.cancel = TRUE;
+}
+
+static MIWI_SCAN_STATUS ScanFinish(MIWI_SCAN_STATUS status, BYTE *count)
+{
+    MiWiPROStateMachine.bits.searchingForNetwork = 0;
+    /* Temporary tuning must never write the network freezer. */
+    if (currentChannel != activeScan.home)
+    {
+        if (MiMAC_SetChannel(activeScan.home, 0))
+            currentChannel = activeScan.home;
+        else
+        {
+            /* Let the foreground SPI recovery task repair the bus first. */
+            if (MRF24J40_SpiFaultActive())
+            {
+                activeScan.restorePending = TRUE;
+                return MIWI_SCAN_BUSY;
+            }
+            status = MIWI_SCAN_FAILED;
+        }
+    }
+    if (status != MIWI_SCAN_DONE)
+        ActiveScanResultIndex = 0;
+    if (count) *count = ActiveScanResultIndex;
+    activeScan.status = status;
+    return status;
+}
+
+MIWI_SCAN_STATUS MiWiPRO_ScanTask(BYTE *count)
+{
+    BYTE channel, result;
+    DWORD mask;
+    if (count) *count = activeScan.status == MIWI_SCAN_DONE ? ActiveScanResultIndex : 0;
+    if (activeScan.status != MIWI_SCAN_BUSY)
+        return activeScan.status;
+
+    if (activeScan.restorePending)
+        return ScanFinish(MIWI_SCAN_FAILED, count);
+    if (activeScan.transmitting)
+    {
+        result = MRF24J40_PollTx();
+        if (result == MRF_TX_PENDING) return MIWI_SCAN_BUSY;
+        MRF24J40_ReleaseTx();
+        activeScan.transmitting = FALSE;
+        if (result != MRF_TX_OK)
+            return ScanFinish(MIWI_SCAN_FAILED, count);
+        activeScan.started = MiWi_TickGet();
+    }
+    if (MRF24J40_SpiFaultActive()) return ScanFinish(MIWI_SCAN_FAILED, count);
+    if (activeScan.cancel) return ScanFinish(MIWI_SCAN_CANCELLED, count);
+    if (MiWiPROStateMachine.bits.searchingForNetwork)
+    {
+        if (ActiveScanResultIndex >= ACTIVE_SCAN_RESULT_SIZE)
+            return ScanFinish(MIWI_SCAN_DONE, count);
+        if (MiWi_TickGetDiff(MiWi_TickGet(), activeScan.started) < ScanTime[activeScan.duration])
+            return MIWI_SCAN_BUSY;
+        MiWiPROStateMachine.bits.searchingForNetwork = 0;
+    }
+    if (!activeScan.remaining) return ScanFinish(MIWI_SCAN_DONE, count);
+
+    for (channel = 0, mask = 1; !(activeScan.remaining & mask); ++channel)
+        mask <<= 1;
+    activeScan.remaining &= ~mask;
+    if (!MiMAC_SetChannel(channel, 0))
+        return ScanFinish(MIWI_SCAN_FAILED, count);
+    currentChannel = channel;
+    if (!MRF24J40_StartBeaconRequest(MAC_COMMAND_BEACON_REQUEST, channel))
+    {
+        /* A trigger SPI fault can leave a failed result latched. */
+        if (MRF24J40_SpiFaultActive()) MRF24J40_ReleaseTx();
+        return ScanFinish(MIWI_SCAN_FAILED, count);
+    }
+    activeScan.transmitting = TRUE;
+    MiWiPROStateMachine.bits.searchingForNetwork = 1;
+    return MIWI_SCAN_BUSY;
+}
+#endif
+
 /************************************************************************************
  * Function:
  *      BYTE    MiApp_SearchConnection(BYTE ScanDuartion, DWORD ChannelMap)
@@ -5277,6 +5398,11 @@ BYTE MiApp_SearchConnection(INPUT BYTE ScanDuration, INPUT DWORD ChannelMap)
     BYTE backupChannel = currentChannel;
     MIWI_TICK t1;
 //    MIWI_TICK t2;
+#ifdef MIWI_PRO_ASYNC_TX
+    if (activeScan.status == MIWI_SCAN_BUSY) return 0;
+    activeScan.status = MIWI_SCAN_IDLE;
+#endif
+
         
     if (ScanDuration < 1 || ScanDuration > 14) {
         //printf("ERROR: Invalid ScanDuration (%d). Must be between 1-14.\n", ScanDuration);
