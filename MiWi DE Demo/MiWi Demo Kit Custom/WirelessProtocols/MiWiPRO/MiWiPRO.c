@@ -3205,7 +3205,35 @@ START_ASSOCIATION_RESPONSE:
          *                  the message across multiple hops to reach the
          *                  destination node.
          ********************************************************************/
+#if defined(MIWI_PRO_ASYNC_TX)
+        /* Copy the synchronous latch before MiWiPROTasks can send again. */
+        static BOOL SendSyncHop(WORD hop, MIWI_SYNC_TX_INFO *info)
+        {
+            MRF24J40_TX_SNAPSHOT sample;
+            BOOL sent = MiMAC_SendPacket(MTP, TxBuffer, TxData);
+            if (info)
+            {
+                info->macResult = (BYTE)MRF24J40_GetTxDiagnostics(FALSE, &sample);
+                info->txStatus = sample.txStatus;
+                info->retryCount = sample.retryCount;
+                info->nextHop = hop;
+                info->macAttempted = TRUE;
+            }
+            return sent;
+        }
+
+        static BOOL RouteMessageEx(WORD_VAL PANID, WORD_VAL ShortAddress,
+                                   BOOL SecEn, MIWI_SYNC_TX_INFO *info);
         BOOL RouteMessage(WORD_VAL PANID, WORD_VAL ShortAddress, BOOL SecEn)
+        {
+            return RouteMessageEx(PANID, ShortAddress, SecEn, NULL);
+        }
+
+        static BOOL RouteMessageEx(WORD_VAL PANID, WORD_VAL ShortAddress,
+                                   BOOL SecEn, MIWI_SYNC_TX_INFO *info)
+#else
+        BOOL RouteMessage(WORD_VAL PANID, WORD_VAL ShortAddress, BOOL SecEn)
+#endif
         {
             BYTE i;
             BYTE parentNode = ShortAddress.v[1];
@@ -3294,7 +3322,11 @@ START_ASSOCIATION_RESPONSE:
                             return FALSE;
                         }
                     #endif
+#if defined(MIWI_PRO_ASYNC_TX)
+                    return SendSyncHop(ShortAddress.Val, info);
+#else
                     return MiMAC_SendPacket(MTP, TxBuffer, TxData);
+#endif
                 }
             }
                     
@@ -3357,7 +3389,11 @@ START_ASSOCIATION_RESPONSE:
                     return FALSE;
                 }
             #endif
+#if defined(MIWI_PRO_ASYNC_TX)
+            if (!SendSyncHop(tempShortAddress.Val, info))
+#else
             if( MiMAC_SendPacket(MTP, TxBuffer, TxData) == FALSE )
+#endif
             {
                 RouterFailures[parentNode]++;
                 return FALSE;
@@ -6359,15 +6395,33 @@ void MiWiPRO_GetDirectTxStats(MIWI_ASYNC_TX_STATS *stats)
 }
 #endif
 
-BOOL MiApp_UnicastConnection( INPUT BYTE ConnectionIndex, 
+BOOL MiApp_UnicastConnection( INPUT BYTE ConnectionIndex,
                         INPUT BOOL SecEn)
+#if defined(MIWI_PRO_ASYNC_TX)
+{
+    return MiApp_UnicastConnectionEx(ConnectionIndex, SecEn, NULL);
+}
+
+BOOL MiApp_UnicastConnectionEx(BYTE ConnectionIndex, BOOL SecEn, MIWI_SYNC_TX_INFO *info)
+#endif
 {
     BYTE MiWiPROFrameControl;
-    
+
+#if defined(MIWI_PRO_ASYNC_TX)
+    if (info)
+    {
+        memset(info, 0, sizeof(*info));
+        info->macResult = MRF_MAC_NO_SAMPLE;
+    }
+    if (ConnectionIndex >= CONNECTION_SIZE) return FALSE;
+#endif
     if( ConnectionTable[ConnectionIndex].status.bits.isValid == 0 )
     {
         return FALSE;
     }
+#if defined(MIWI_PRO_ASYNC_TX)
+    if (info) info->destination = ConnectionTable[ConnectionIndex].AltAddress.Val;
+#endif
     if( MiWiPROAckRequired && TxBuffer[MIWI_PRO_HEADER_LEN])
     {
         MiWiPROStateMachine.bits.MiWiPROAckInProgress = 1;
@@ -6394,7 +6448,12 @@ BOOL MiApp_UnicastConnection( INPUT BYTE ConnectionIndex,
     TxBuffer[10] = MiWiPROSeqNum++;			    //sequence number
     
     #if defined(NWK_ROLE_COORDINATOR)
+#if defined(MIWI_PRO_ASYNC_TX)
+        if (!RouteMessageEx(ConnectionTable[ConnectionIndex].PANID,
+                            ConnectionTable[ConnectionIndex].AltAddress, SecEn, info))
+#else
         if( FALSE == RouteMessage(ConnectionTable[ConnectionIndex].PANID, ConnectionTable[ConnectionIndex].AltAddress, SecEn) )
+#endif
         {
             MiWiPROStateMachine.bits.MiWiPROAckInProgress = 0;
             return FALSE;

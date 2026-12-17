@@ -65,6 +65,18 @@
 void MiWiPROTasks(void);	
 #if defined(__PIC32MX__) && defined(MRF24J40) && defined(NWK_ROLE_COORDINATOR)
 #define MIWI_PRO_ASYNC_TX
+/* Synchronous unicast only. The BOOL retains the legacy delivery semantics.
+ * macAttempted means the driver was called. A queued indirect message or
+ * routing rejection has no MAC sample. macResult holds an MRF_MAC_RESULT.
+ * nextHop is meaningful only when macAttempted is TRUE. */
+typedef struct
+{
+    WORD destination, nextHop;
+    BYTE macResult, txStatus, retryCount;
+    BOOL macAttempted;
+} MIWI_SYNC_TX_INFO;
+BOOL MiApp_UnicastConnectionEx(BYTE index, BOOL secure, MIWI_SYNC_TX_INFO *info);
+
 #define MIWI_ASYNC_TX_DEPTH 8
 #define MIWI_ASYNC_TX_MAC_RETRIES 1
 typedef struct
