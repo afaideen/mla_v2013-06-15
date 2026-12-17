@@ -361,6 +361,58 @@ void HandleSecurity(void);
 #if defined(__PIC32MX__)
     static volatile BYTE asyncTxResult = MRF_TX_IDLE;
     static MIWI_TICK asyncTxStart;
+
+    /* One aligned PIC32MX word read captures validity and TXSTAT together.
+     * A legacy send can finish before a previous async result is released. */
+    #define MRF_TXSTAT_VALID 0x100u
+    static volatile WORD syncTxSnapshot, asyncTxSnapshot;
+
+    /* Preserve local errors in the same atomic sample as the status byte. */
+    #define MRF_SAMPLE_SPI_FAULT 0x200u
+    #define MRF_SAMPLE_TIMEOUT   0x400u
+    #define MRF_TXNSTAT_MASK     0x01u
+    #define MRF_CCAFAIL_MASK     0x20u
+
+    static BOOL CopyTxSnapshot(WORD sample, MRF24J40_TX_SNAPSHOT *out)
+    {
+        out->txStatus = (BYTE)sample;
+        out->retryCount = (BYTE)((sample >> 6) & 3u);
+        return (sample & MRF_TXSTAT_VALID) != 0;
+    }
+
+    BOOL MRF24J40_GetTxSnapshot(BOOL async, MRF24J40_TX_SNAPSHOT *out)
+    {
+        if (!out) return FALSE;
+        return CopyTxSnapshot(async ? asyncTxSnapshot : syncTxSnapshot, out);
+    }
+
+    MRF_MAC_RESULT MRF24J40_GetTxDiagnostics(BOOL async, MRF24J40_TX_SNAPSHOT *out)
+    {
+        WORD sample = async ? asyncTxSnapshot : syncTxSnapshot;
+        MRF24J40_TX_SNAPSHOT local;
+        if (!out) out = &local;
+        if (!CopyTxSnapshot(sample, out))
+        {
+            if (sample == MRF_SAMPLE_SPI_FAULT) return MRF_MAC_SPI_FAULT;
+            if (sample == MRF_SAMPLE_TIMEOUT) return MRF_MAC_TIMEOUT;
+            return MRF_MAC_NO_SAMPLE;
+        }
+        if (!(out->txStatus & MRF_TXNSTAT_MASK)) return MRF_MAC_SUCCESS;
+        if (out->txStatus & MRF_CCAFAIL_MASK) return MRF_MAC_CHANNEL_BUSY;
+        /* Only TX_PENDING_ACK frames supply valid TXSTAT. A missing ACK
+         * is inferred from retry exhaustion, never proof of parent loss. */
+        if (out->retryCount == 3u) return MRF_MAC_NO_ACK_LIKELY;
+        return MRF_MAC_UNKNOWN_FAILURE;
+    }
+
+    static void FailPendingAsyncSpi(void)
+    {
+        if (asyncTxResult == MRF_TX_PENDING)
+        {
+            asyncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
+            asyncTxResult = MRF_TX_FAILED;
+        }
+    }
 #endif
 #if defined(PIC32MZ_CURIOSITY_V2)
     void SPIPut2(BYTE v);
@@ -1158,7 +1210,16 @@ void HandleSecurity(void);
         #endif
         MIWI_TICK t1, t2;
 
-        if (RADIO_SPI_FAILED()) return FALSE;
+#if defined(__PIC32MX__)
+        if (!async) syncTxSnapshot = 0;
+#endif
+        if (RADIO_SPI_FAILED())
+        {
+#if defined(__PIC32MX__)
+            if (!async) syncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
+#endif
+            return FALSE;
+        }
         #if defined(NVM_FAULT_ENABLED) && defined(ENABLE_SECURITY) && defined(ENABLE_NETWORK_FREEZER)
             if (transParam.flags.bits.secEn && NVMFaultActive()) return FALSE;
         #endif
@@ -1193,7 +1254,13 @@ void HandleSecurity(void);
             t1 = MiWi_TickGet();
             while( MRF24J40Status.bits.TX_BUSY ) 
             {
-                if (RADIO_SPI_FAILED()) return FALSE;
+                if (RADIO_SPI_FAILED())
+                {
+#if defined(__PIC32MX__)
+                    if (!async) syncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
+#endif
+                    return FALSE;
+                }
                 RADIO_POLL_IRQ();
 
                 t2 = MiWi_TickGet();
@@ -1423,6 +1490,7 @@ void HandleSecurity(void);
 #if defined(__PIC32MX__)
         if (async)
         {
+            asyncTxSnapshot = 0;
             asyncTxStart = MiWi_TickGet();
             asyncTxResult = MRF_TX_PENDING;
         }
@@ -1458,7 +1526,8 @@ void HandleSecurity(void);
             MRF24J40Status.bits.TX_BUSY = 0;
             MRF24J40Status.bits.TX_PENDING_ACK = 0;
 #if defined(__PIC32MX__)
-            if (asyncTxResult == MRF_TX_PENDING) asyncTxResult = MRF_TX_FAILED;
+            if (async) FailPendingAsyncSpi();
+            else syncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
 #endif
             return FALSE;
         }
@@ -1469,7 +1538,13 @@ void HandleSecurity(void);
             t1 = MiWi_TickGet();
             while(1)
             {   
-                if (RADIO_SPI_FAILED()) return FALSE;
+                if (RADIO_SPI_FAILED())
+                {
+#if defined(__PIC32MX__)
+                    if (!async) syncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
+#endif
+                    return FALSE;
+                }
                 RADIO_POLL_IRQ();
                 if( MRF24J40Status.bits.TX_BUSY == 0 )
                 {
@@ -1496,6 +1571,9 @@ void HandleSecurity(void);
                     InitMRF24J40();
                     MiMAC_SetAltAddress(myNetworkAddress.v, MAC_PANID.v);
                     MRF24J40Status.bits.TX_BUSY = 0;
+#if defined(__PIC32MX__)
+                    syncTxSnapshot = MRF_SAMPLE_TIMEOUT;
+#endif
                             
                     return FALSE;
                 }
@@ -1541,7 +1619,7 @@ void HandleSecurity(void);
         BYTE savedRFIE;
         if (RADIO_SPI_FAILED())
         {
-            if (asyncTxResult == MRF_TX_PENDING) asyncTxResult = MRF_TX_FAILED;
+            FailPendingAsyncSpi();
             return asyncTxResult;
         }
         if (asyncTxResult == MRF_TX_PENDING)
@@ -1554,6 +1632,7 @@ void HandleSecurity(void);
                 if (asyncTxResult == MRF_TX_PENDING)
                 {
                     /* Same radio recovery as the legacy timeout path. */
+                    asyncTxSnapshot = MRF_SAMPLE_TIMEOUT;
                     asyncTxResult = MRF_TX_TIMEOUT;
                     InitMRF24J40();
                     MiMAC_SetAltAddress(myNetworkAddress.v, MAC_PANID.v);
@@ -1573,7 +1652,10 @@ void HandleSecurity(void);
     void MRF24J40_ReleaseTx(void)
     {
         if (asyncTxResult != MRF_TX_PENDING)
+        {
+            asyncTxSnapshot = 0;
             asyncTxResult = MRF_TX_IDLE;
+        }
     }
 
     BOOL MRF24J40_SpiFaultActive(void)
@@ -1609,7 +1691,7 @@ void HandleSecurity(void);
         MRF24J40Status.bits.TX_FAIL = 1;
         MRF24J40Status.bits.RX_SECURITY = 0;
         MRF24J40Status.bits.RX_IGNORE_SECURITY = 0;
-        if (asyncTxResult == MRF_TX_PENDING) asyncTxResult = MRF_TX_FAILED;
+        FailPendingAsyncSpi();
         /* Init the transceiver only, not MiMAC_Init: preserve queue and security counters. */
         radioSpiFault = FALSE;
         ++rxStats.spiRadioResets;
@@ -2129,6 +2211,7 @@ void HandleSecurity(void);
         RFIE = 0;
         MRF24J40Status.Val = 0;
 #if defined(__PIC32MX__)
+        syncTxSnapshot = asyncTxSnapshot = 0;
         asyncTxResult = MRF_TX_IDLE;
 #endif
         rxHead = 0;
@@ -2481,9 +2564,10 @@ rxSpiAbort:
 static void HandleMRF24J40TXInterrupt(void)
 {
 //	MIWI_TICK fnStart = MiWi_TickGet();
-	//if the TX interrupt was triggered
-	//clear the busy flag indicating the transmission was complete
-	MRF24J40Status.bits.TX_BUSY = 0;
+#if defined(__PIC32MX__) && !defined(TARGET_SMALL)
+    /* Ignore late status after timeout or cancellation. */
+    BYTE activeTx = MRF24J40Status.bits.TX_BUSY;
+#endif
 //	CheckPacketACK(); //No need
 
 	failureCounter = 0;
@@ -2501,10 +2585,23 @@ static void HandleMRF24J40TXInterrupt(void)
             MRF24J40Status.bits.TX_FAIL = 1;
             MRF24J40Status.bits.TX_PENDING_ACK = 0;
 #if defined(__PIC32MX__)
-            if (asyncTxResult == MRF_TX_PENDING) asyncTxResult = MRF_TX_FAILED;
+            if (activeTx && asyncTxResult != MRF_TX_PENDING)
+                syncTxSnapshot = MRF_SAMPLE_SPI_FAULT;
+            FailPendingAsyncSpi();
 #endif
+            MRF24J40Status.bits.TX_BUSY = 0;
             return;
         }
+#if defined(__PIC32MX__)
+        if (activeTx)
+        {
+            WORD sample = MRF_TXSTAT_VALID | results.Val;
+            if (asyncTxResult == MRF_TX_PENDING)
+                asyncTxSnapshot = sample;
+            else
+                syncTxSnapshot = sample;
+        }
+#endif
 
 		if(results.bits.b0 == 1)
 		{
@@ -2523,6 +2620,7 @@ static void HandleMRF24J40TXInterrupt(void)
     if (asyncTxResult == MRF_TX_PENDING)
         asyncTxResult = MRF24J40Status.bits.TX_FAIL ? MRF_TX_FAILED : MRF_TX_OK;
 #endif
+    MRF24J40Status.bits.TX_BUSY = 0;
 //	MIWI_TICK fnEnd = MiWi_TickGet();
 //	uint32_t fnElapsed = MiWi_TickGetDiff(fnEnd, fnStart);
 //	unsigned long fnElapsed_ms = TICK_TO_MS(fnElapsed);

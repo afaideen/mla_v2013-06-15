@@ -386,6 +386,32 @@
     void MRF24J40_GetRxStats(MRF24J40_RX_STATS *stats);
     BOOL MRF24J40_SpiRecoveryTask(void); /* foreground only */
     BOOL MRF24J40_SpiFaultActive(void);
+    /* Foreground only. Read sync immediately after send, async after
+     * completion and before ReleaseTx. FALSE means no valid TXSTAT.
+     * Failed starts do not replace an outstanding async transaction. */
+    typedef struct
+    {
+        BYTE txStatus;
+        BYTE retryCount;
+    } MRF24J40_TX_SNAPSHOT;
+    BOOL MRF24J40_GetTxSnapshot(BOOL async, MRF24J40_TX_SNAPSHOT *out);
+
+    typedef enum
+    {
+        MRF_MAC_NO_SAMPLE = 0,
+        MRF_MAC_SUCCESS,
+        MRF_MAC_CHANNEL_BUSY,
+        MRF_MAC_NO_ACK_LIKELY,
+        MRF_MAC_UNKNOWN_FAILURE,
+        MRF_MAC_SPI_FAULT,
+        MRF_MAC_TIMEOUT
+    } MRF_MAC_RESULT;
+
+    /* Same lifetime as GetTxSnapshot. Read after a completed send only.
+     * No sample includes no-ACK-request frames. A rejected async start
+     * has no new result. Optional out receives zeros without valid TXSTAT. */
+    MRF_MAC_RESULT MRF24J40_GetTxDiagnostics(BOOL async, MRF24J40_TX_SNAPSHOT *out);
+
     /* Dedicated result latch for a foreground asynchronous direct unicast. */
     #define MRF_TX_IDLE     0
     #define MRF_TX_PENDING  1
