@@ -13,6 +13,19 @@ def extract(path, first, last):
 irq = extract("Transceivers/MRF24J40/MRF24J40.c", "/* PHASE16.6 IRQ COORDINATION BEGIN */", "/* PHASE16.6 IRQ COORDINATION END */")
 guard = extract("WirelessProtocols/MSPI.c", "/* PHASE16 EEPROM GUARD BEGIN */", "/* PHASE16 EEPROM GUARD END */")
 nvm = extract("WirelessProtocols/NVM.c", "/* PHASE16 EEPROM NVM BEGIN */", "/* PHASE16 EEPROM NVM END */")
+layout_source = (root / "WirelessProtocols/NVM.c").read_text(encoding="utf-8")
+layout = layout_source[layout_source.index("WORD nextEEPosition;"):layout_source.rindex("    #endif")]
+layout = layout[:layout.rindex("    #endif")]
+# Production allocator and NVMInit, with the target's 14-byte entry ABI modeled.
+layout_stubs = r'''
+#define CONNECTION_SIZE 5
+#define NUM_COORDINATOR 8
+#define ENABLE_NVM_MAC
+typedef struct { WORD pan, alt; BYTE address[8], status, peer; } CONNECTION_ENTRY;
+static WORD nvmMyPANID, nvmCurrentChannel, nvmConnMode, nvmConnectionTable;
+static WORD nvmOutFrameCounter, nvmMyShortAddress, nvmMyLongAddress, nvmMyParent;
+static WORD nvmSecurity, nvmRoutingTable, nvmNeighborRoutingTable, nvmFamilyTree, nvmRole;
+'''
 mac_source = (root / "MAC_EEProm.c").read_text(encoding="utf-8")
 mac = mac_source[mac_source.index("void EEPROMRead(BYTE *dest, BYTE addr, BYTE count)\n{"):]
 stubs = r'''
@@ -20,6 +33,7 @@ stubs = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 /* Model an earlier C32 peripheral/legacy SPI header owning _SPI_H_. */
 #define _SPI_H_
 #include "MSPI.h"
@@ -52,6 +66,14 @@ static unsigned forced_busy=0, reject_wel=0, corrupt_read=0, fail_after=0;
 static unsigned writes=0, reads=0, data_len=0, max_data=0, delay_calls=0;
 static DWORD previous_transaction=0;
 static BYTE memory[256];
+#if defined(NVM_ASYNC_ENABLED)
+static jmp_buf power_cut;
+static unsigned cut_write, cut_prefix;
+static void maybe_cut(unsigned prefix)
+{
+    if (cut_write && writes==cut_write && prefix==cut_prefix) longjmp(power_cut,1);
+}
+#endif
 
 static void start_command(void)
 {
@@ -76,12 +98,22 @@ static void SPIPut(BYTE value)
         if (op==SPI_READ) { assert(!busy); ++reads; }
         return;
     }
-    if (pos==2) { addr=value; return; }
+    if (pos==2) {
+        addr=value;
+        #if defined(NVM_ASYNC_ENABLED)
+        if (op==SPI_WRITE) maybe_cut(0);
+        #endif
+        return;
+    }
     assert(op==SPI_WRITE && wel);
     assert(data_len < NVM_PAGE_SIZE);
     if (data_len) assert((addr & 15)!=0);
+    assert(addr < 192); /* factory BP0=1: no writes to upper quarter */
     memory[addr++]=value;
     ++data_len;
+    #if defined(NVM_ASYNC_ENABLED)
+    maybe_cut(data_len);
+    #endif
     if(data_len>max_data) max_data=data_len;
 }
 static BYTE SPIGet(void)
@@ -89,9 +121,9 @@ static BYTE SPIGet(void)
     start_command();
     if (op==SPI_RD_STATUS)
     {
-        if (forced_busy) return 1;
-        if (busy) { --busy; return 1; }
-        return wel ? 2 : 0;
+        if (forced_busy) return 5;
+        if (busy) { --busy; return 5; }
+        return wel ? 6 : 4;
     }
     assert(op==SPI_READ && pos==2 && data_len<NVM_PAGE_SIZE);
     ++data_len;
@@ -126,6 +158,42 @@ static void Delay10us(unsigned n)
 # Guard counters have external linkage in production; match that here.
 stubs = stubs.replace("static volatile DWORD mspiEepromTransactions", "volatile DWORD mspiEepromTransactions")
 test = r'''
+#if defined(NVM_ASYNC_ENABLED)
+static void reboot_model(void)
+{
+    nvmFaultCode=0; nvmAsyncState=NVM_ASYNC_IDLE; nvmJournalReady=FALSE;
+    busy=wel=op=data_len=pos=0; RFIE=1; expected_ie=1; RF_INT_PIN=1; MAC_nCS=1;
+}
+static void interrupted_recovery(const BYTE *image, const BYTE *expected, BOOL reset)
+{
+    static unsigned page, prefix;
+    unsigned pages = reset ? 9 : 6;
+    for (page=1; page<=pages; ++page)
+    {
+        for (prefix=0; prefix<=16; ++prefix)
+        {
+            memcpy(memory,image,256);
+            reboot_model();
+            if (reset) assert(NVMInit());
+            cut_write=writes+page; cut_prefix=prefix;
+            if (setjmp(power_cut)==0)
+            {
+                if (reset) assert(NVMJournalFactoryReset());
+                else assert(NVMInit());
+            }
+            cut_write=0;
+            reboot_model();
+            assert(NVMInit());
+            if (reset)
+                assert(!memcmp(memory,image,NVM_HOME_SIZE) ||
+                       !memcmp(memory,expected,NVM_HOME_SIZE));
+            else
+                assert(!memcmp(memory,expected,NVM_HOME_SIZE));
+            assert(!memcmp(memory+192,image+192,64));
+        }
+    }
+}
+#endif
 int main(void)
 {
     BYTE source[40], dest[40];
@@ -146,13 +214,13 @@ int main(void)
     RF_INT_PIN=1;
 
     /* Exact boundary must not emit a phantom extra write. */
-    NVMWrite(source, 0, 16);
+    assert(NVMRawWrite(source, 0, 16));
     assert(writes==1 && !busy && MAC_nCS && RFIE);
     assert(memcmp(memory, source, 16)==0);
     /* Unaligned three-page write and readback. */
-    NVMWrite(source, 15, 32);
+    assert(NVMRawWrite(source, 15, 32));
     assert(writes==4 && !busy);
-    NVMRead(dest, 15, 32);
+    assert(NVMRawRead(dest, 15, 32));
     assert(reads==6 && !memcmp(source,dest,32));
     assert(max_data==16 && delay_calls>0);
     /* No bus activity for zero length. */
@@ -162,7 +230,7 @@ int main(void)
     assert(before==mspiEepromTransactions);
     /* Preserve a caller's intentionally disabled interrupt and pending flag. */
     RFIE=0; RFIF=1; RF_INT_PIN=0; expected_ie=0;
-    NVMRead(dest, 15, 1);
+    assert(NVMRawRead(dest, 15, 1));
     assert(!RFIE && RFIF && MAC_nCS);
     assert(dest[0]==source[0]);
     assert(mspiEepromMaskMaxTicks<=18);
@@ -178,11 +246,19 @@ int main(void)
             snapshot[j]=(BYTE)(110+j);
             replacement[j]=snapshot[j];
         }
+        assert(NVMInit());
+        assert(nvmConnectionTable==0 && nvmMyPANID==80 && nvmCurrentChannel==82 &&
+               nvmConnMode==83 && nvmOutFrameCounter==84 && nvmMyShortAddress==88 &&
+               nvmMyParent==90 && nvmSecurity==91 && nvmRoutingTable==92 &&
+               nvmNeighborRoutingTable==93 && nvmFamilyTree==101 && nvmRole==109 &&
+               nextEEPosition==110 && nvmMyLongAddress==0xFFFF);
+        assert(nvmJournalFormats==1 && !memcmp(memory+70,nvmFormatMarker,10));
+        assert(memory[0]==0xFF && memory[80]==0xFF);
         last=mspiEepromTransactions;
         accepted=nvmAsyncAccepted;
         completed=nvmAsyncCompleted;
         writes_before=writes;
-        assert(NVMAsyncSchedule(snapshot, 63, 32));
+        assert(NVMAsyncSchedule(snapshot, 15, 32));
         assert(NVMAsyncBusy() && nvmAsyncAccepted==accepted+1);
         assert(nvmAsyncCompleted==completed && mspiEepromTransactions==last);
         assert(!NVMAsyncSchedule(snapshot, 100, 5));
@@ -205,12 +281,12 @@ int main(void)
             assert(mspiEepromTransactions==last+1);
             assert(RFIE && MAC_nCS);
             ++packets_serviced;
-            assert(++steps<100);
+            assert(++steps<150);
         }
         assert(packets_serviced>20);
-        assert(writes==writes_before+3 && nvmAsyncPages==3);
+        assert(writes==writes_before+8 && nvmAsyncPages==8);
         assert(nvmAsyncCompleted==completed+1 && !busy);
-        assert(!memcmp(memory+63,replacement,32));
+        assert(!memcmp(memory+15,replacement,32));
         /* Idle task performs no SPI activity. Invalid range preserves EUI. */
         last=mspiEepromTransactions;
         NVMAsyncTask();
@@ -241,7 +317,7 @@ int main(void)
         unsigned writesBefore;
         RFIE=1; RF_INT_PIN=1; expected_ie=1;
         memcpy(memory+EEPROM_MAC_ADDR,factory,sizeof(factory));
-        assert(NVMAsyncSchedule(source, 120, 4));
+        assert(NVMAsyncSchedule(source, 104, 4));
         flushBefore=nvmAsyncFlushes;
         EEPROMRead(result, EEPROM_MAC_ADDR, sizeof(result));
         assert(!NVMAsyncBusy() && nvmAsyncFlushes==flushBefore+1);
@@ -263,6 +339,100 @@ int main(void)
         EEPROMRead(result, EEPROM_MAC_ADDR, 0);
         assert(mspiEepromTransactions==txBefore);
         puts("PASS: protected MAC read, pending IRQ, EUI mapping, busy readiness, prior write flush and zero length");
+    }
+    #endif
+    #if defined(NVM_ASYNC_ENABLED)
+    /* Real journal engine: reboot at each foreground step; on a WRITE,
+     * also simulate a torn page with every possible written prefix. */
+    {
+        BYTE old[256], wanted[256], beforePage[256], torn[256], payload[70];
+        unsigned cut, prefix, j, step, lastWrite, page, cases=0;
+        unsigned done=0;
+        for (j=0;j<256;++j) old[j]=(BYTE)(j*17+3);
+        memset(old+NVM_JOURNAL_HEADER,0,NVM_PAGE_SIZE);
+        memcpy(old+70,nvmFormatMarker,10);
+        memcpy(wanted,old,256);
+        for (j=0;j<sizeof(payload);++j) payload[j]=(BYTE)(0xA0+j);
+        memcpy(wanted,payload,sizeof(payload));
+        for (cut=0;cut<150 && !done;++cut)
+        {
+            for (prefix=0;prefix<=NVM_PAGE_SIZE;++prefix)
+            {
+                memcpy(memory,old,256);
+                nvmFaultCode=0; nvmAsyncState=NVM_ASYNC_IDLE;
+                busy=wel=op=data_len=0; RFIE=1; expected_ie=1; RF_INT_PIN=1;
+                assert(NVMJournalRecover());
+                assert(NVMAsyncSchedule(payload,0,sizeof(payload)));
+                for (step=0;step<cut && NVMAsyncBusy();++step)
+                {
+                    lastWrite=writes;
+                    memcpy(beforePage,memory,256);
+                    NVMAsyncTask();
+                    if (step+1==cut && writes!=lastWrite)
+                    {
+                        page=(addr-1)&~15u;
+                        /* Model torn bytes within the affected physical page. */
+                        memcpy(memory+page+prefix,beforePage+page+prefix,16-prefix);
+                    }
+                }
+                if (!NVMAsyncBusy()) done=1;
+                memcpy(torn,memory,256);
+                /* Model MCU reboot, EEPROM contents retained. */
+                nvmFaultCode=0; nvmAsyncState=NVM_ASYNC_IDLE; nvmJournalReady=FALSE;
+                busy=wel=op=data_len=0;
+                assert(NVMJournalRecover());
+                assert(!memcmp(memory,old,NVM_HOME_SIZE) ||
+                       !memcmp(memory,wanted,NVM_HOME_SIZE));
+                assert(!memcmp(memory+192,old+192,64));
+                /* Reboot again: replay must be idempotent. */
+                memcpy(torn,memory,256);
+                nvmJournalReady=FALSE;
+                assert(NVMJournalRecover());
+                assert(!memcmp(memory,torn,256));
+                ++cases;
+            }
+        }
+        assert(done && cases>500);
+        printf("PASS: %u interruption cases, including torn page writes; old/new home, EUI, repeated boot\n",cases);
+        /* Interrupt the actual synchronous boot replay itself at each page/byte. */
+        memcpy(memory,old,256);
+        assert(NVMInit());
+        assert(NVMAsyncSchedule(payload,0,sizeof(payload)));
+        while (nvmJournalStage!=NVM_STAGE_HOME ||
+               nvmAsyncState!=NVM_ASYNC_WREN) NVMAsyncTask();
+        memcpy(torn,memory,256);
+        reboot_model();
+        interrupted_recovery(torn,wanted,FALSE);
+        /* Interrupt factory reset during commit, home replay, and journal clear. */
+        NVMJournalBlank();
+        memcpy(wanted,nvmJournalData,NVM_HOME_SIZE);
+        interrupted_recovery(old,wanted,TRUE);
+        puts("PASS: 255 repeated recovery/reset interruption cases");
+        /* Corrupt a committed payload: refuse to publish bad data. */
+        memcpy(memory,old,256);
+        assert(NVMJournalRecover());
+        assert(NVMAsyncSchedule(payload,0,sizeof(payload)));
+        while (nvmJournalStage!=NVM_STAGE_HOME ||
+               nvmAsyncState!=NVM_ASYNC_WREN) NVMAsyncTask();
+        memory[NVM_JOURNAL_PAYLOAD]^=1;
+        nvmAsyncState=NVM_ASYNC_IDLE; nvmJournalReady=FALSE;
+        busy=wel=op=data_len=0;
+        assert(!NVMJournalRecover() && nvmFaultCode==NVM_FAULT_JOURNAL);
+        assert(!memcmp(memory,old,NVM_HOME_SIZE));
+        memcpy(memory,old,256); nvmFaultCode=0;
+        assert(NVMJournalRecover());
+        /* Factory reset is committed as implicit blank, preserving EUI and marker. */
+        NVMJournalBlank();
+        NVMJournalMakeHeader(0,NVM_JOURNAL_RESET);
+        assert(NVMRawWrite(nvmJournalHeader,NVM_JOURNAL_HEADER,NVM_PAGE_SIZE));
+        nvmJournalReady=FALSE;
+        assert(NVMJournalRecover());
+        for(j=0;j<NVM_HOME_SIZE;++j)
+            if (j<70 || j>=80) assert(memory[j]==0xFF);
+        assert(!memcmp(memory+70,nvmFormatMarker,10));
+        assert(!memcmp(memory+192,old+192,64));
+        assert(NVMJournalFactoryReset());
+        nvmAsyncFailed=0;
     }
     #endif
     /* Actual shared restore policy: tail re-pend is bounded. */
@@ -321,9 +491,15 @@ int main(void)
     reject_wel=1;
     assert(!NVMWriteChecked(source, 0, 1) && nvmFaultCode==NVM_FAULT_WEL);
     nvmFaultCode=0; reject_wel=0;
+    #if defined(NVM_ASYNC_ENABLED)
+    assert(NVMJournalRecover());
+    #endif
     corrupt_read=1;
     assert(!NVMWriteChecked(source, 0, 1) && nvmFaultCode==NVM_FAULT_VERIFY);
     nvmFaultCode=0; corrupt_read=0;
+    #if defined(NVM_ASYNC_ENABLED)
+    assert(NVMJournalRecover());
+    #endif
     #if defined(NVM_ASYNC_ENABLED)
     {
         DWORD completed=nvmAsyncCompleted;
@@ -333,6 +509,7 @@ int main(void)
         assert(!NVMAsyncBusy() && nvmAsyncFailed==1 && nvmAsyncCompleted==completed);
         assert(nvmFaultCode==NVM_FAULT_WIP && !NVMAsyncSchedule(source, 0, 1));
         nvmFaultCode=0; forced_busy=0;
+        assert(NVMJournalRecover());
     }
     #endif
     dest[0]=0xAB;
@@ -355,7 +532,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "#include <stdint.h>\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\n"
         "typedef uint32_t DWORD;\ntypedef int BOOL;\n#define TRUE 1\n#define FALSE 0\n#endif\n", encoding="utf-8")
     path.write_text(stubs + irq + guard + nvm + "\n#if defined(NVM_ASYNC_ENABLED)\n"
-                    + mac + "\n#endif\n" + test, encoding="utf-8")
+                    + layout_stubs + layout + "\n" + mac + "\n#endif\n" + test, encoding="utf-8")
     # Check both the legacy and actual target header feature selection.
     target_flags = ["__PIC32MX__", "WIRELESS_EVAL_BOARD", "HARDWARE_SPI",
                     "MRF24J40", "EEPROM_SHARE_SPI", "ENABLE_NVM",

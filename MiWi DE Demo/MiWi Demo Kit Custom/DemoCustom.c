@@ -18,6 +18,7 @@
 #include "definitions.h"
 #include "NVM.h"
 #include "WirelessProtocols/NVMFault.h"
+#include "WirelessProtocols/NVMAsync.h"
 #if defined(__PIC32MX__)
 #include <peripheral/reset.h>
 #endif
@@ -947,6 +948,10 @@ static void App_ShowNodeInfo(void)
 
 void FactoryResetEEPROM(void)
 {
+    #if defined(NVM_ASYNC_ENABLED)
+    /* One transaction: reset all logical bytes, never the journal or EUI. */
+    if (!NVMJournalFactoryReset()) return;
+    #else
     BYTE blank[FACTORY_RESET_BLOCK];
     WORD addr = 0;
     WORD bytesLeft = 0xFA; // Only erase up to 0xF9 (skip MAC area)
@@ -961,5 +966,6 @@ void FactoryResetEEPROM(void)
         addr += chunk;
         bytesLeft -= chunk;
     }
+    #endif
     // Optionally, print "MAC preserved" to LCD for reassurance.
 }

@@ -252,6 +252,11 @@
         {
             MSPI_EEPROM_TRANSACTION t;
             WORD i;
+            #if defined(NVM_ASYNC_ENABLED)
+            /* Keep the factory-protected upper quarter untouched even if BP is clear. */
+            if (addr >= 192 || count > (WORD)(192-addr))
+                return NVMFail(NVM_FAULT_JOURNAL);
+            #endif
             MSPI_EepromBegin(&t);
             NVMAddress(&t, SPI_WRITE, addr);
             for (i = 0; i < count && !t.failed; ++i)
@@ -268,104 +273,10 @@
             return TRUE;
         }
 
-        #if defined(NVM_ASYNC_ENABLED)
-        /* PHASE16.4 NVM ASYNC BEGIN */
-        enum { NVM_ASYNC_IDLE, NVM_ASYNC_WAIT_READY, NVM_ASYNC_WREN,
-               NVM_ASYNC_CHECK_WEL, NVM_ASYNC_WRITE, NVM_ASYNC_WAIT_PAGE,
-               NVM_ASYNC_VERIFY };
-        static BYTE nvmAsyncState;
-        static BYTE nvmAsyncData[TOTAL_NVM_BYTES];
-        static WORD nvmAsyncAddr, nvmAsyncRemaining, nvmAsyncOffset, nvmAsyncChunk;
-        static DWORD nvmAsyncWaitStart;
-        volatile DWORD nvmAsyncAccepted, nvmAsyncCompleted, nvmAsyncRejected, nvmAsyncFailed;
-        volatile DWORD nvmAsyncBusyPolls, nvmAsyncPages, nvmAsyncFlushes;
-
-        BOOL NVMAsyncBusy(void) { return nvmAsyncState != NVM_ASYNC_IDLE; }
-
-        BOOL NVMAsyncSchedule(const BYTE *source, WORD addr, WORD count)
-        {
-            WORD i;
-            if (NVMFaultActive() || NVMAsyncBusy() || !source || !count ||
-                addr >= EEPROM_MAC_ADDR || count > (WORD)(EEPROM_MAC_ADDR - addr) ||
-                count > (WORD)sizeof(nvmAsyncData))
-            {
-                ++nvmAsyncRejected;
-                return FALSE;
-            }
-            for (i = 0; i < count; ++i) nvmAsyncData[i] = source[i];
-            nvmAsyncAddr = addr;
-            nvmAsyncRemaining = count;
-            nvmAsyncOffset = 0;
-            nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
-            nvmAsyncState = NVM_ASYNC_WAIT_READY;
-            ++nvmAsyncAccepted;
-            return TRUE;
-        }
-
-        void NVMAsyncTask(void)
-        {
-            BYTE status;
-            if (!NVMAsyncBusy()) return;
-            if (NVMFaultActive()) goto failed;
-            Delay10us(1);
-            switch (nvmAsyncState)
-            {
-                case NVM_ASYNC_WAIT_READY:
-                case NVM_ASYNC_WAIT_PAGE:
-                    if (!NVMReadStatus(&status) || !NVMCheckBusy(status, nvmAsyncWaitStart))
-                        goto failed;
-                    if (status & 1) ++nvmAsyncBusyPolls;
-                    else nvmAsyncState = (nvmAsyncState == NVM_ASYNC_WAIT_READY) ?
-                        NVM_ASYNC_WREN : NVM_ASYNC_VERIFY;
-                    break;
-                case NVM_ASYNC_WREN:
-                    if (!NVMWriteEnable()) goto failed;
-                    nvmAsyncState = NVM_ASYNC_CHECK_WEL;
-                    break;
-                case NVM_ASYNC_CHECK_WEL:
-                    if (!NVMCheckWEL()) goto failed;
-                    nvmAsyncState = NVM_ASYNC_WRITE;
-                    break;
-                case NVM_ASYNC_WRITE:
-                    nvmAsyncChunk = NVM_PAGE_SIZE - (nvmAsyncAddr & (NVM_PAGE_SIZE - 1));
-                    if (nvmAsyncChunk > nvmAsyncRemaining) nvmAsyncChunk = nvmAsyncRemaining;
-                    if (!NVMWritePage(nvmAsyncData + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
-                        goto failed;
-                    nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
-                    nvmAsyncState = NVM_ASYNC_WAIT_PAGE;
-                    break;
-                case NVM_ASYNC_VERIFY:
-                    if (!NVMVerifyPage(nvmAsyncData + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
-                        goto failed;
-                    ++nvmAsyncPages;
-                    nvmAsyncAddr += nvmAsyncChunk;
-                    nvmAsyncOffset += nvmAsyncChunk;
-                    nvmAsyncRemaining -= nvmAsyncChunk;
-                    if (nvmAsyncRemaining) nvmAsyncState = NVM_ASYNC_WREN;
-                    else { nvmAsyncState = NVM_ASYNC_IDLE; ++nvmAsyncCompleted; }
-                    break;
-            }
-            return;
-        failed:
-            nvmAsyncState = NVM_ASYNC_IDLE;
-            ++nvmAsyncFailed;
-        }
-
-        void NVMAsyncFlush(void)
-        {
-            if (NVMAsyncBusy()) ++nvmAsyncFlushes;
-            while (NVMAsyncBusy()) NVMAsyncTask();
-        }
-        /* PHASE16.4 NVM ASYNC END */
-        #endif
-
-        BOOL NVMReadChecked(BYTE *dest, WORD addr, WORD count)
+        static BOOL NVMRawRead(BYTE *dest, WORD addr, WORD count)
         {
             WORD chunk, i;
             if (!count) return !NVMFaultActive();
-            #if defined(NVM_ASYNC_ENABLED)
-                NVMAsyncFlush();
-            #endif
             if (NVMFaultActive() || !NVMWaitReady()) return FALSE;
             while (count)
             {
@@ -380,13 +291,10 @@
             return TRUE;
         }
 
-        BOOL NVMWriteChecked(const BYTE *source, WORD addr, WORD count)
+        static BOOL NVMRawWrite(const BYTE *source, WORD addr, WORD count)
         {
             WORD chunk;
             if (!count) return !NVMFaultActive();
-            #if defined(NVM_ASYNC_ENABLED)
-                NVMAsyncFlush();
-            #endif
             if (NVMFaultActive() || !NVMWaitReady()) return FALSE;
             while (count)
             {
@@ -405,6 +313,350 @@
                 count -= chunk;
             }
             return TRUE;
+        }
+
+        #if defined(NVM_ASYNC_ENABLED)
+        /* PHASE22 JOURNAL BEGIN
+         * 0..69 table, 70..79 format marker, 80..111 scalar records.
+         * 112..175 journal payload, 176..191 final 6 payload bytes + header.
+         * 192..255 factory-protected: never issue a WRITE to these addresses.
+         * Commit-page CRC16 covers its payload tail and metadata; CRC32 covers
+         * all logical redo bytes. Home pages are replayed in full.
+         */
+        #if NVM_PAGE_SIZE != 16 || TOTAL_NVM_BYTES != 256 || EEPROM_MAC_ADDR != 250
+            #error Phase 22 journal requires the 25AA02E48 EEPROM geometry
+        #endif
+        #define NVM_HOME_SIZE NVM_JOURNAL_HOME_SIZE
+        #define NVM_TABLE_SIZE 70
+        #define NVM_SCALAR_BASE 80
+        #define NVM_JOURNAL_PAYLOAD 112
+        #define NVM_JOURNAL_HEADER 176
+        #define NVM_JOURNAL_PREFIX 64
+        #define NVM_JOURNAL_RESET 0xFF
+        static const BYTE nvmFormatMarker[10] = {0x4D,0x49,0x57,0x49,0x32,0x32,0x01,0xA5,0x5A,0xC3};
+        static BYTE nvmJournalData[NVM_HOME_SIZE];
+        static BYTE nvmJournalHeader[NVM_PAGE_SIZE];
+        static const BYTE nvmJournalClear[NVM_PAGE_SIZE] = {0};
+        static BOOL nvmJournalReady;
+        volatile DWORD nvmJournalRecovered, nvmJournalFormats;
+
+        static DWORD NVMJournalCRC(const BYTE *p, WORD len)
+        {
+            DWORD crc = 0xFFFFFFFFUL;
+            BYTE bit;
+            while (len--)
+            {
+                crc ^= *p++;
+                for (bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320UL : 0);
+            }
+            return crc ^ 0xFFFFFFFFUL;
+        }
+
+        static void NVMJournalPut32(BYTE *p, DWORD v)
+        {
+            BYTE i;
+            for (i = 0; i < 4; ++i) { p[i] = (BYTE)v; v >>= 8; }
+        }
+
+        static DWORD NVMJournalGet32(const BYTE *p)
+        {
+            return (DWORD)p[0] | ((DWORD)p[1] << 8) |
+                   ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24);
+        }
+
+        static BOOL NVMJournalRange(WORD addr, WORD count)
+        {
+            if (!count) return FALSE;
+            if (addr < NVM_TABLE_SIZE)
+                return count <= (WORD)(NVM_TABLE_SIZE-addr);
+            return addr >= NVM_SCALAR_BASE && addr < NVM_HOME_SIZE &&
+                   count <= (WORD)(NVM_HOME_SIZE-addr);
+        }
+
+        static void NVMJournalMarker(BYTE *p)
+        {
+            BYTE i;
+            for (i = 0; i < sizeof(nvmFormatMarker); ++i) p[i] = nvmFormatMarker[i];
+        }
+
+        static void NVMJournalMakeHeader(WORD addr, WORD count)
+        {
+            WORD i;
+            DWORD crc;
+            for (i = 0; i < 6; ++i)
+                nvmJournalHeader[i] = (count != NVM_JOURNAL_RESET && count > NVM_JOURNAL_PREFIX+i) ?
+                    nvmJournalData[NVM_JOURNAL_PREFIX+i] : 0;
+            nvmJournalHeader[6] = 0xC2;
+            nvmJournalHeader[7] = 0x22;
+            nvmJournalHeader[8] = (BYTE)addr;
+            nvmJournalHeader[9] = (BYTE)count;
+            NVMJournalPut32(nvmJournalHeader+10, NVMJournalCRC(nvmJournalData,
+                count == NVM_JOURNAL_RESET ? NVM_HOME_SIZE : count));
+            crc = NVMJournalCRC(nvmJournalHeader, 14);
+            nvmJournalHeader[14] = (BYTE)crc;
+            nvmJournalHeader[15] = (BYTE)(crc >> 8);
+        }
+
+        static BOOL NVMJournalHeaderValid(void)
+        {
+            DWORD crc = NVMJournalCRC(nvmJournalHeader,14);
+            return nvmJournalHeader[6] == 0xC2 && nvmJournalHeader[7] == 0x22 &&
+                   nvmJournalHeader[14] == (BYTE)crc && nvmJournalHeader[15] == (BYTE)(crc >> 8);
+        }
+
+        static void NVMJournalBlank(void)
+        {
+            WORD i;
+            for (i = 0; i < NVM_HOME_SIZE; ++i) nvmJournalData[i] = 0xFF;
+            NVMJournalMarker(nvmJournalData+NVM_TABLE_SIZE);
+        }
+
+        /* Caller has recovered any old transaction or is formatting an unmarked
+         * legacy layout. A reset is itself a redo transaction with implicit data. */
+        static BOOL NVMJournalResetRaw(void)
+        {
+            NVMJournalBlank();
+            NVMJournalMakeHeader(0, NVM_JOURNAL_RESET);
+            if (!NVMRawWrite(nvmJournalHeader, NVM_JOURNAL_HEADER, NVM_PAGE_SIZE) ||
+                !NVMRawWrite(nvmJournalData, 0, NVM_HOME_SIZE) ||
+                !NVMRawWrite(nvmJournalClear, NVM_JOURNAL_HEADER, NVM_PAGE_SIZE))
+                return FALSE;
+            return TRUE;
+        }
+
+        static BOOL NVMJournalRecover(void)
+        {
+            WORD addr, count, prefix, i, homeCount;
+            BYTE marker[10];
+            nvmJournalReady = FALSE;
+            if (!NVMRawRead(nvmJournalHeader, NVM_JOURNAL_HEADER, NVM_PAGE_SIZE))
+                return FALSE;
+            if (NVMJournalHeaderValid())
+            {
+                addr = nvmJournalHeader[8];
+                count = nvmJournalHeader[9];
+                if (count == NVM_JOURNAL_RESET && addr == 0)
+                {
+                    NVMJournalBlank();
+                    count = homeCount = NVM_HOME_SIZE;
+                }
+                else
+                {
+                    if (!NVMJournalRange(addr,count) || (addr & (NVM_PAGE_SIZE-1)) ||
+                        count > NVM_TABLE_SIZE ||
+                        ((count & (NVM_PAGE_SIZE-1)) && addr+count != NVM_TABLE_SIZE))
+                        return NVMFail(NVM_FAULT_JOURNAL);
+                    homeCount = (count+NVM_PAGE_SIZE-1) & ~(NVM_PAGE_SIZE-1);
+                    prefix = count > NVM_JOURNAL_PREFIX ? NVM_JOURNAL_PREFIX : count;
+                    if (!NVMRawRead(nvmJournalData, NVM_JOURNAL_PAYLOAD, prefix))
+                        return FALSE;
+                    for (i = prefix; i < count; ++i) nvmJournalData[i] = nvmJournalHeader[i-prefix];
+                    if (homeCount != count) NVMJournalMarker(nvmJournalData+count);
+                }
+                if (NVMJournalGet32(nvmJournalHeader+10) != NVMJournalCRC(nvmJournalData,count))
+                    return NVMFail(NVM_FAULT_JOURNAL);
+                if (!NVMRawWrite(nvmJournalData,addr,homeCount) ||
+                    !NVMRawWrite(nvmJournalClear,NVM_JOURNAL_HEADER,NVM_PAGE_SIZE))
+                    return FALSE;
+                ++nvmJournalRecovered;
+            }
+            /* Legacy layout is deliberately not interpreted as the new schema. */
+            if (!NVMRawRead(marker,NVM_TABLE_SIZE,sizeof(marker))) return FALSE;
+            for (i = 0; i < sizeof(marker); ++i)
+                if (marker[i] != nvmFormatMarker[i]) break;
+            if (i != sizeof(marker))
+            {
+                if (!NVMJournalResetRaw()) return FALSE;
+                ++nvmJournalFormats;
+            }
+            nvmJournalReady = TRUE;
+            return TRUE;
+        }
+
+        /* PHASE16.4 NVM ASYNC BEGIN */
+        enum { NVM_ASYNC_IDLE, NVM_ASYNC_WAIT_READY, NVM_ASYNC_PREPARE,
+               NVM_ASYNC_WREN, NVM_ASYNC_CHECK_WEL, NVM_ASYNC_WRITE,
+               NVM_ASYNC_WAIT_PAGE, NVM_ASYNC_VERIFY };
+        enum { NVM_STAGE_PAYLOAD, NVM_STAGE_COMMIT, NVM_STAGE_HOME, NVM_STAGE_CLEAR };
+        static BYTE nvmAsyncState, nvmJournalStage;
+        static BYTE nvmAsyncData[NVM_HOME_SIZE];
+        static WORD nvmRequestAddr, nvmRequestCount, nvmHomeAddr, nvmHomeCount, nvmPrepareOffset, nvmRedoCount;
+        static WORD nvmAsyncAddr, nvmAsyncRemaining, nvmAsyncOffset, nvmAsyncChunk;
+        static const BYTE *nvmAsyncBuffer;
+        static BOOL nvmAsyncPublic;
+        static DWORD nvmAsyncWaitStart;
+        volatile DWORD nvmAsyncAccepted, nvmAsyncCompleted, nvmAsyncRejected, nvmAsyncFailed;
+        volatile DWORD nvmAsyncBusyPolls, nvmAsyncPages, nvmAsyncFlushes;
+
+        BOOL NVMAsyncBusy(void) { return nvmAsyncState != NVM_ASYNC_IDLE; }
+
+        static BOOL NVMJournalStart(const BYTE *source, WORD addr, WORD count, BOOL publicJob)
+        {
+            WORD i;
+            if (NVMFaultActive() || NVMAsyncBusy() || !nvmJournalReady ||
+                !source || !NVMJournalRange(addr, count))
+                return FALSE;
+            for (i = 0; i < count; ++i) nvmAsyncData[i] = source[i];
+            nvmRequestAddr = addr;
+            nvmRequestCount = count;
+            nvmHomeAddr = addr & ~(NVM_PAGE_SIZE-1);
+            nvmHomeCount = ((addr + count + NVM_PAGE_SIZE-1) & ~(NVM_PAGE_SIZE-1)) - nvmHomeAddr;
+            nvmRedoCount = nvmHomeCount;
+            if (nvmHomeAddr < NVM_TABLE_SIZE && nvmHomeAddr+nvmHomeCount > NVM_TABLE_SIZE)
+                nvmRedoCount = NVM_TABLE_SIZE-nvmHomeAddr;
+            nvmPrepareOffset = 0;
+            nvmAsyncPublic = publicJob;
+            nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
+            nvmAsyncState = NVM_ASYNC_WAIT_READY;
+            return TRUE;
+        }
+
+        BOOL NVMAsyncSchedule(const BYTE *source, WORD addr, WORD count)
+        {
+            if (!NVMJournalStart(source, addr, count, TRUE))
+            {
+                ++nvmAsyncRejected;
+                return FALSE;
+            }
+            ++nvmAsyncAccepted;
+            return TRUE;
+        }
+
+        static void NVMJournalStage(BYTE stage, const BYTE *buffer, WORD addr, WORD count)
+        {
+            nvmJournalStage = stage;
+            nvmAsyncBuffer = buffer;
+            nvmAsyncAddr = addr;
+            nvmAsyncRemaining = count;
+            nvmAsyncOffset = 0;
+            nvmAsyncState = NVM_ASYNC_WREN;
+        }
+
+        void NVMAsyncTask(void)
+        {
+            BYTE status;
+            WORD i;
+            if (!NVMAsyncBusy()) return;
+            if (NVMFaultActive()) goto failed;
+            Delay10us(1);
+            switch (nvmAsyncState)
+            {
+                case NVM_ASYNC_WAIT_READY:
+                case NVM_ASYNC_WAIT_PAGE:
+                    if (!NVMReadStatus(&status) || !NVMCheckBusy(status, nvmAsyncWaitStart))
+                        goto failed;
+                    if (status & 1) { if (nvmAsyncPublic) ++nvmAsyncBusyPolls; }
+                    else nvmAsyncState = (nvmAsyncState == NVM_ASYNC_WAIT_READY) ?
+                        NVM_ASYNC_PREPARE : NVM_ASYNC_VERIFY;
+                    break;
+                case NVM_ASYNC_PREPARE:
+                    if (!NVMReadPage(nvmHomeAddr+nvmPrepareOffset, NVM_PAGE_SIZE))
+                        goto failed;
+                    for (i = 0; i < NVM_PAGE_SIZE; ++i)
+                        nvmJournalData[nvmPrepareOffset+i] = nvmReadBuffer[i];
+                    nvmPrepareOffset += NVM_PAGE_SIZE;
+                    if (nvmPrepareOffset == nvmHomeCount)
+                    {
+                        for (i = 0; i < nvmRequestCount; ++i)
+                            nvmJournalData[nvmRequestAddr-nvmHomeAddr+i] = nvmAsyncData[i];
+                        if (nvmRedoCount != nvmHomeCount)
+                            NVMJournalMarker(nvmJournalData+nvmRedoCount);
+                        NVMJournalMakeHeader(nvmHomeAddr, nvmRedoCount);
+                        NVMJournalStage(NVM_STAGE_PAYLOAD, nvmJournalData,
+                            NVM_JOURNAL_PAYLOAD, nvmRedoCount > NVM_JOURNAL_PREFIX ?
+                            NVM_JOURNAL_PREFIX : nvmRedoCount);
+                    }
+                    break;
+                case NVM_ASYNC_WREN:
+                    if (!NVMWriteEnable()) goto failed;
+                    nvmAsyncState = NVM_ASYNC_CHECK_WEL;
+                    break;
+                case NVM_ASYNC_CHECK_WEL:
+                    if (!NVMCheckWEL()) goto failed;
+                    nvmAsyncState = NVM_ASYNC_WRITE;
+                    break;
+                case NVM_ASYNC_WRITE:
+                    nvmAsyncChunk = NVM_PAGE_SIZE - (nvmAsyncAddr & (NVM_PAGE_SIZE - 1));
+                    if (nvmAsyncChunk > nvmAsyncRemaining) nvmAsyncChunk = nvmAsyncRemaining;
+                    if (!NVMWritePage(nvmAsyncBuffer + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
+                        goto failed;
+                    nvmAsyncWaitStart = (DWORD)_CP0_GET_COUNT();
+                    nvmAsyncState = NVM_ASYNC_WAIT_PAGE;
+                    break;
+                case NVM_ASYNC_VERIFY:
+                    if (!NVMVerifyPage(nvmAsyncBuffer + nvmAsyncOffset, nvmAsyncAddr, nvmAsyncChunk))
+                        goto failed;
+                    if (nvmAsyncPublic) ++nvmAsyncPages;
+                    nvmAsyncAddr += nvmAsyncChunk;
+                    nvmAsyncOffset += nvmAsyncChunk;
+                    nvmAsyncRemaining -= nvmAsyncChunk;
+                    if (nvmAsyncRemaining) nvmAsyncState = NVM_ASYNC_WREN;
+                    else if (nvmJournalStage == NVM_STAGE_PAYLOAD)
+                        NVMJournalStage(NVM_STAGE_COMMIT, nvmJournalHeader,
+                                        NVM_JOURNAL_HEADER, NVM_PAGE_SIZE);
+                    else if (nvmJournalStage == NVM_STAGE_COMMIT)
+                        NVMJournalStage(NVM_STAGE_HOME, nvmJournalData, nvmHomeAddr, nvmHomeCount);
+                    else if (nvmJournalStage == NVM_STAGE_HOME)
+                        NVMJournalStage(NVM_STAGE_CLEAR, nvmJournalClear,
+                                        NVM_JOURNAL_HEADER, NVM_PAGE_SIZE);
+                    else
+                    {
+                        nvmAsyncState = NVM_ASYNC_IDLE;
+                        if (nvmAsyncPublic) ++nvmAsyncCompleted;
+                    }
+                    break;
+            }
+            return;
+        failed:
+            nvmAsyncState = NVM_ASYNC_IDLE;
+            nvmJournalReady = FALSE;
+            if (nvmAsyncPublic) ++nvmAsyncFailed;
+        }
+
+        void NVMAsyncFlush(void)
+        {
+            if (NVMAsyncBusy()) ++nvmAsyncFlushes;
+            while (NVMAsyncBusy()) NVMAsyncTask();
+        }
+        BOOL NVMJournalFactoryReset(void)
+        {
+            NVMAsyncFlush();
+            if (!nvmJournalReady || NVMFaultActive()) return NVMFail(NVM_FAULT_JOURNAL);
+            nvmJournalReady = FALSE;
+            if (!NVMJournalResetRaw()) return FALSE;
+            nvmJournalReady = TRUE;
+            return TRUE;
+        }
+        /* PHASE16.4 NVM ASYNC END */
+        /* PHASE22 JOURNAL END */
+        #endif
+
+        BOOL NVMReadChecked(BYTE *dest, WORD addr, WORD count)
+        {
+            if (!count) return !NVMFaultActive();
+            #if defined(NVM_ASYNC_ENABLED)
+                NVMAsyncFlush();
+                if (!dest || (!(nvmJournalReady && NVMJournalRange(addr, count)) &&
+                    !(addr >= EEPROM_MAC_ADDR && addr < TOTAL_NVM_BYTES &&
+                      count <= (WORD)(TOTAL_NVM_BYTES-addr))))
+                    return NVMFail(NVM_FAULT_JOURNAL);
+            #endif
+            return NVMRawRead(dest, addr, count);
+        }
+
+        BOOL NVMWriteChecked(const BYTE *source, WORD addr, WORD count)
+        {
+            if (!count) return !NVMFaultActive();
+            #if defined(NVM_ASYNC_ENABLED)
+                NVMAsyncFlush();
+                if (!NVMJournalStart(source, addr, count, FALSE))
+                    return NVMFail(NVM_FAULT_JOURNAL);
+                while (NVMAsyncBusy()) NVMAsyncTask();
+                return !NVMFaultActive();
+            #else
+                return NVMRawWrite(source, addr, count);
+            #endif
         }
 
         void NVMRead(BYTE *dest, WORD addr, WORD count)
@@ -787,9 +1039,12 @@ EEPROM_NEXT_PAGE:
     	WORD nextEEPosition;
         BOOL NVMalloc(WORD size, WORD *location)
         {
-            //WORD retval;
     
+            #if defined(NVM_ASYNC_ENABLED)
+            if (size > (WORD)(NVM_HOME_SIZE - nextEEPosition))
+            #else
             if ((nextEEPosition + size) > TOTAL_NVM_BYTES)
+            #endif
             {
                 return FALSE;
             }
@@ -810,6 +1065,33 @@ EEPROM_NEXT_PAGE:
             #if defined(NVM_FAULT_ENABLED)
                 if (NVMFaultActive()) return FALSE;
             #endif
+            #if defined(NVM_ASYNC_ENABLED)
+                /* Table owns pages 0..4, with marker in the unused last 10 bytes.
+                 * EUI is reconstructed from factory MAC; no duplicate RAM EUI
+                 * is persisted. Non-target configurations retain legacy map. */
+                #if !defined(ENABLE_NVM_MAC)
+                    #error Phase 22 compact layout requires factory EUI
+                #endif
+                if (sizeof(CONNECTION_ENTRY)*CONNECTION_SIZE != NVM_TABLE_SIZE)
+                    return NVMFail(NVM_FAULT_JOURNAL);
+                nvmConnectionTable = 0;
+                nvmMyLongAddress = 0xFFFF; /* not stored on this target */
+                nextEEPosition = NVM_SCALAR_BASE;
+                result &= NVMalloc(2,&nvmMyPANID);
+                result &= NVMalloc(1,&nvmCurrentChannel);
+                result &= NVMalloc(1,&nvmConnMode);
+                result &= NVMalloc(4,&nvmOutFrameCounter);
+                result &= NVMalloc(2,&nvmMyShortAddress);
+                result &= NVMalloc(1,&nvmMyParent);
+                result &= NVMalloc(1,&nvmSecurity);
+                result &= NVMalloc(NUM_COORDINATOR/8,&nvmRoutingTable);
+                result &= NVMalloc((WORD)NUM_COORDINATOR/8*(WORD)NUM_COORDINATOR,&nvmNeighborRoutingTable);
+                result &= NVMalloc(NUM_COORDINATOR,&nvmFamilyTree);
+                result &= NVMalloc(1,&nvmRole);
+                if (!result || nextEEPosition > NVM_HOME_SIZE)
+                    return NVMFail(NVM_FAULT_JOURNAL);
+                if (!NVMJournalRecover()) return FALSE;
+            #else
             nextEEPosition = 0;
             
             result &= NVMalloc(2, &nvmMyPANID);
@@ -846,6 +1128,7 @@ EEPROM_NEXT_PAGE:
                 #endif
             #endif
             
+            #endif
             return result;
         }
         
