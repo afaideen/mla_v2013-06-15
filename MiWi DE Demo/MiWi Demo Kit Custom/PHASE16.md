@@ -32,9 +32,19 @@ The legacy synchronous NVM API, SPIPut/SPIGet hardware polling, and WIP polling 
 - No new writes to the factory EUI range 0xFA–0xFF. Other board/configuration branches remain unchanged. The separate BSP SPIEEPROM.c path and fault timeout handling still need review.
 - The host regression executes the actual MAC EEPROM read functions against the real NVM state machine; covers prior async write drain, readiness, RFIE and RFIF handling, EUI mapping and unchanged EUI bytes, zero-length read. Confirm actual six factory bytes and resulting EUI on the board.
 
+## Phase 16.6 RF interrupt coordination
+- Shared EEPROM release, radio SPI critical-section restore and MiWi PRO final initialization use the MRF24J40 INT2 restore policy on the PIC32MX hardware-SPI eval board. Preserve any latched INT2 edge, honor the saved enable bit and keep INT2 disabled on a radio SPI fault. If returning to foreground with IRQ still low and no flag pending, re-pend it.
+- The ISR processes one status snapshot (TX/RX/SEC), preserves edges arriving during processing, and suppresses synthetic re-pending inside its own register transactions. On exit, if IRQ remains low after a handled snapshot, synthesize another interrupt if no flag is already pending. Cap consecutive synthetic tail kicks at 3; an empty/unhandled snapshot or exhausted budget defers to the foreground polling and transaction-restore paths, avoiding an unlimited software-only ISR chain.
+- Existing foreground TX/RX polling uses the same fault-aware restore policy. Recovery and guarded TX timeout no longer clear a potentially newer pending RFIF late after resetting the radio. Initialization preserves pending edges and will not enable a faulted radio.
+- Debugger counters: radioIrqRestoreKicks, radioIrqTailKicks, radioIrqDeferred, radioIrqEmptySnapshots (held-low, no handled status, no pending flag). These count software events, not received frames. Genuine hardware edges remain serviced normally.
+- Legacy non-target configurations keep their existing RFIF/RFIE behavior. No RX FIFO, MAC buffer capacity, protocol security processing or EEPROM persistence format changes. A continuously toggling IRQ can still create genuine interrupt load; stuck-low detection/fault escalation and bounded EEPROM transport timeouts remain Phase 16.7 work.
+- Existing mspiEepromMaskMaxTicks measurement excludes the final restore helper overhead. Use GPIO/logic-analyzer measurements to validate actual mask duration.
+- Target acceptance: measure active-low IRQ and both CS pins, inject simultaneous TX/RX/SEC traffic and bursts during EEPROM writes; inspect pending IRQ counters, sequence gaps, absence of software-only IRQ storm and correct delivery/recovery. Confirm no radio fault re-enables INT2 prematurely.
+
 ## Host verification
 Run from this directory:
 - python3 tests/test_eeprom_transactions.py (legacy and actual target feature-selection variants)
+- python3 tests/test_rf_irq_coordination.py (actual ISR body with mock status/IRQ, simultaneous TX/RX/SEC, edge preservation and bounded tail retry)
 - python3 tests/test_pan_nvm_dispatch.py (actual four deferred-save branches, legacy and PAN async variants)
 - python3 tests/test_temperature_decoder.py
 - python3 tests/test_packet_dispatch.py

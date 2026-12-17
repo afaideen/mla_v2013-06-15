@@ -54,6 +54,7 @@
 #include "WirelessProtocols/Console.h"
 #include "WirelessProtocols/MSPI.h"
 #include "MSPI_EEPROM.h"
+#include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
 
 #if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40) && defined(EEPROM_SHARE_SPI)
 #include <cp0defs.h>
@@ -78,16 +79,15 @@ void MSPI_EepromEnd(const MSPI_EEPROM_TRANSACTION *transaction)
     DWORD elapsed;
     MAC_nCS = 1;
     ++mspiEepromTransactions;
-    /* Do not clear a pending edge. Re-pend a held-low IRQ before enabling. */
+    /* Count held-low observations; the radio owner restores INT2 and re-pends if needed. */
     if (transaction->savedRFIE && RF_INT_PIN == 0)
     {
-        RFIF = 1;
         ++mspiEepromPendingIrqs;
     }
     elapsed = (DWORD)((DWORD)_CP0_GET_COUNT() - transaction->startTick);
     if (elapsed > mspiEepromMaskMaxTicks)
         mspiEepromMaskMaxTicks = elapsed;
-    RFIE = transaction->savedRFIE;
+    MRF24J40_RestoreInterrupt(transaction->savedRFIE);
 }
 /* PHASE16 EEPROM GUARD END */
 #endif

@@ -62,6 +62,7 @@
     #include "WirelessProtocols/NVMAsync.h"
     #include "Transceivers/MCHP_MAC.h"
     #include "Transceivers/Transceivers.h"
+    #include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
     #include "WirelessProtocols/MCHP_API.h"
     #include "WirelessProtocols/EEPROM.h"
     
@@ -4873,8 +4874,15 @@ EndOfSearchLoop:
         
         MiWiPROSeqNum = TMRL;
         
-        RFIF = 0;
-        RFIE = 1;
+        #if defined(__PIC32MX__) && defined(WIRELESS_EVAL_BOARD) && defined(HARDWARE_SPI) && defined(MRF24J40)
+            /* Preserve a pending edge and never enable a faulted radio. */
+            RFIE = 0;
+            MRF24J40_RestoreInterrupt(1);
+            if (MRF24J40_SpiFaultActive()) return FALSE;
+        #else
+            RFIF = 0;
+            RFIE = 1;
+        #endif
 //        printf("\r\nMiWi Pro initialization succeeded!\r\n");
         
         return TRUE;        

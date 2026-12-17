@@ -10,6 +10,7 @@ def extract(path, first, last):
     source = (root / path).read_text(encoding="utf-8")
     return source[source.index(first):source.index(last)]
 
+irq = extract("Transceivers/MRF24J40/MRF24J40.c", "/* PHASE16.6 IRQ COORDINATION BEGIN */", "/* PHASE16.6 IRQ COORDINATION END */")
 guard = extract("WirelessProtocols/MSPI.c", "/* PHASE16 EEPROM GUARD BEGIN */", "/* PHASE16 EEPROM GUARD END */")
 nvm = extract("WirelessProtocols/NVM.c", "/* PHASE16 EEPROM NVM BEGIN */", "/* PHASE16 EEPROM NVM END */")
 mac_source = (root / "MAC_EEProm.c").read_text(encoding="utf-8")
@@ -25,6 +26,7 @@ stubs = r'''
 #include "MSPI_EEPROM.h"
 #include "MSPI_EEPROM.h"
 #include "NVMAsync.h"
+#include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
 #if defined(NVM_ASYNC_ENABLED)
 #define MY_ADDRESS_LENGTH 8
 static BYTE myLongAddress[MY_ADDRESS_LENGTH];
@@ -40,6 +42,7 @@ static BYTE myLongAddress[MY_ADDRESS_LENGTH];
 #define SPI_EN_WRT 6
 static BYTE RFIE=1, RFIF=0, RF_INT_PIN=1, MAC_nCS=1;
 static DWORD ticks;
+static BOOL radioSpiFault=FALSE;
 #define _CP0_GET_COUNT() (ticks)
 static volatile DWORD mspiEepromTransactions, mspiEepromMaskMaxTicks, mspiEepromPendingIrqs;
 static unsigned expected_ie=1, busy=0, wel=0, op=0, pos=0, addr=0;
@@ -257,6 +260,49 @@ int main(void)
         puts("PASS: protected MAC read, pending IRQ, EUI mapping, busy readiness, prior write flush and zero length");
     }
     #endif
+    /* Actual shared restore policy: tail re-pend is bounded. */
+    {
+        unsigned j;
+        DWORD tails=radioIrqTailKicks, deferred=radioIrqDeferred;
+        RFIE=1; RFIF=0; RF_INT_PIN=0;
+        RadioIrqPoll();
+        assert(RFIF && RFIE);
+        for (j=0;j<RADIO_IRQ_TAIL_BUDGET;++j)
+        {
+            RFIF=0;
+            radioIrqInHandler=TRUE;
+            MRF24J40_RestoreInterrupt(1);
+            assert(!RFIF);
+            RadioIrqFinish(TRUE);
+            assert(RFIF && !radioIrqInHandler);
+        }
+        RFIF=0;
+        radioIrqInHandler=TRUE;
+        RadioIrqFinish(TRUE);
+        assert(!RFIF && radioIrqTailKicks==tails+RADIO_IRQ_TAIL_BUDGET);
+        assert(radioIrqDeferred==deferred+1);
+        RadioIrqPoll();
+        assert(RFIF && !radioIrqTailChain);
+        RFIF=0;
+        radioIrqInHandler=TRUE;
+        RadioIrqFinish(FALSE);
+        assert(!RFIF && radioIrqEmptySnapshots==1);
+        /* Already latched edge is preserved even if pin is now high. */
+        RFIF=1; RF_INT_PIN=1; RFIE=0;
+        MRF24J40_RestoreInterrupt(1);
+        assert(RFIE && RFIF);
+        MRF24J40_RestoreInterrupt(0);
+        assert(!RFIE && RFIF);
+        RFIF=0; RF_INT_PIN=0;
+        RadioIrqPoll();
+        assert(!RFIE && !RFIF);
+        RFIF=1;
+        radioSpiFault=TRUE;
+        MRF24J40_RestoreInterrupt(1);
+        assert(!RFIE && RFIF);
+        radioSpiFault=FALSE;
+        puts("PASS: shared IRQ restore, held-low retry, bounded tail, empty snapshot, preserved edge and fault latch");
+    }
     puts("PASS: legacy SPI header collision, INT2 restoration, pending IRQ, tick wrap, page limits, busy polling outside mask, readback and zero length");
     return 0;
 }
@@ -271,7 +317,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "#ifndef MOCK_GENERIC_TYPES_H\n#define MOCK_GENERIC_TYPES_H\n"
         "#include <stdint.h>\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\n"
         "typedef uint32_t DWORD;\ntypedef int BOOL;\n#define TRUE 1\n#define FALSE 0\n#endif\n", encoding="utf-8")
-    path.write_text(stubs + guard + nvm + "\n#if defined(NVM_ASYNC_ENABLED)\n"
+    path.write_text(stubs + irq + guard + nvm + "\n#if defined(NVM_ASYNC_ENABLED)\n"
                     + mac + "\n#endif\n" + test, encoding="utf-8")
     # Check both the legacy and actual target header feature selection.
     target_flags = ["__PIC32MX__", "WIRELESS_EVAL_BOARD", "HARDWARE_SPI",
@@ -280,5 +326,5 @@ with tempfile.TemporaryDirectory() as tmp:
     for flags in ([], ["-D" + flag for flag in target_flags]):
         subprocess.run([os.environ.get("CC", "cc"), "-std=c89", "-pedantic-errors",
                         "-Wall", "-Wextra", "-Werror", "-I", str(root / "WirelessProtocols"),
-                        "-I", tmp] + flags + [str(path), "-o", str(binary)], check=True)
+                        "-I", str(root), "-I", tmp] + flags + [str(path), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

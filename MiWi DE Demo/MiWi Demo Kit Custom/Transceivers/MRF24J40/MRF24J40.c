@@ -67,6 +67,7 @@ void HandleSecurity(void);
     #include "GenericTypeDefs.h"
     #include "Transceivers/MCHP_MAC.h"
     #include "WirelessProtocols/MSPI.h"
+    #include "Transceivers/MRF24J40/MRF24J40_IRQ.h"
     #include "Transceivers/Transceivers.h"
     #include "WirelessProtocols/Console.h"
     #include "WirelessProtocols/SymbolTime.h"
@@ -92,7 +93,81 @@ void HandleSecurity(void);
     volatile DWORD MRF24J40_DebugFaultAfter = 0;
 #endif
     #define RADIO_SPI_FAILED() (radioSpiFault)
-    #define RADIO_RESTORE_RFIE(v) do { RFIE = radioSpiFault ? 0 : (v); } while (0)
+    /* PHASE16.6 IRQ COORDINATION BEGIN */
+    /* INT2 is edge triggered; MRF24J40 IRQ can remain low. Acknowledge
+     * one status snapshot per ISR, then re-pend only a bounded chain.
+     * An empty/unhandled snapshot or exhausted chain defers to foreground. */
+    #define RADIO_IRQ_TAIL_BUDGET 3u
+    static volatile BOOL radioIrqInHandler = FALSE;
+    static volatile BYTE radioIrqTailChain;
+    volatile DWORD radioIrqRestoreKicks;
+    volatile DWORD radioIrqTailKicks;
+    volatile DWORD radioIrqDeferred;
+    volatile DWORD radioIrqEmptySnapshots;
+
+    static __inline__ __attribute__((always_inline)) void RadioRestoreRFIE(BYTE saved)
+    {
+        if (radioSpiFault || !saved)
+        {
+            RFIE = 0;
+            return;
+        }
+        /* Do not synthesize IRQs inside the ISR's register transactions.
+         * Its tail owns the held-low check; preserve any genuine edge. */
+        if (!radioIrqInHandler && !RFIF && RF_INT_PIN == 0)
+        {
+            radioIrqTailChain = 0;
+            ++radioIrqRestoreKicks;
+            RFIF = 1;
+        }
+        RFIE = 1;
+    }
+
+    void MRF24J40_RestoreInterrupt(BYTE saved)
+    {
+        /* Caller owns the masked interval and both CS pins are high. */
+        RadioRestoreRFIE(saved);
+    }
+
+    static void RadioIrqPoll(void)
+    {
+        BYTE saved;
+        /* Foreground fallback, never override a disabled/faulted INT2. */
+        if (radioSpiFault || !RFIE || RFIF || RF_INT_PIN != 0) return;
+        saved = RFIE;
+        RFIE = 0;
+        RadioRestoreRFIE(saved);
+    }
+
+    static void RadioIrqFinish(BOOL handled)
+    {
+        radioIrqInHandler = FALSE;
+        if (radioSpiFault || !RFIE) return;
+        if (RF_INT_PIN != 0)
+        {
+            radioIrqTailChain = 0;
+            return;
+        }
+        /* A hardware edge is already pending; don't clear it. */
+        if (RFIF) return;
+        if (!handled)
+        {
+            ++radioIrqEmptySnapshots;
+            ++radioIrqDeferred;
+            return;
+        }
+        if (radioIrqTailChain >= RADIO_IRQ_TAIL_BUDGET)
+        {
+            ++radioIrqDeferred;
+            return;
+        }
+        ++radioIrqTailChain;
+        ++radioIrqTailKicks;
+        RFIF = 1;
+    }
+    /* PHASE16.6 IRQ COORDINATION END */
+    #define RADIO_RESTORE_RFIE(v) RadioRestoreRFIE(v)
+    #define RADIO_POLL_IRQ() RadioIrqPoll()
     static void RadioSpiLatchFault(void)
     {
         PHY_CS = 1;
@@ -182,6 +257,7 @@ void HandleSecurity(void);
     #define MRF24J40_FAST_RX_ACTIVE 0
     #define RADIO_SPI_FAILED() FALSE
     #define RADIO_RESTORE_RFIE(v) do { RFIE = (v); } while (0)
+    #define RADIO_POLL_IRQ() do { if (RF_INT_PIN == 0) RFIF = 1; } while (0)
 #endif
   
     /************************ VARIABLES ********************************/
@@ -701,10 +777,7 @@ void HandleSecurity(void);
         
 //        HandleInterruptFlags();
         //set the interrupt flag just in case the interrupt was missed
-        if(RF_INT_PIN == 0)
-        {
-            RFIF = 1; //original
-        }
+        RADIO_POLL_IRQ();
         
         //If the stack TX has been busy for a long time then
         //time out the TX because we may have missed the interrupt 
@@ -1088,8 +1161,7 @@ void HandleSecurity(void);
         {
             while (MRF24J40_PollTx() == MRF_TX_PENDING)
             {
-                if (RF_INT_PIN == 0)
-                    RFIF = 1;
+                RADIO_POLL_IRQ();
             }
         }
         else if (MRF24J40Status.bits.TX_BUSY || asyncTxResult != MRF_TX_IDLE)
@@ -1101,10 +1173,7 @@ void HandleSecurity(void);
             while( MRF24J40Status.bits.TX_BUSY ) 
             {
                 if (RADIO_SPI_FAILED()) return FALSE;
-                if(RF_INT_PIN == 0)
-                {
-                    RFIF = 1;
-                }
+                RADIO_POLL_IRQ();
 
                 t2 = MiWi_TickGet();
                 t2.Val = MiWi_TickGetDiff(t2, t1);
@@ -1377,10 +1446,7 @@ void HandleSecurity(void);
             while(1)
             {   
                 if (RADIO_SPI_FAILED()) return FALSE;
-                if( RF_INT_PIN == 0 )
-                {
-                    RFIF = 1;
-                }
+                RADIO_POLL_IRQ();
                 if( MRF24J40Status.bits.TX_BUSY == 0 )
                 {
 //                    //Transmission complete
@@ -1448,8 +1514,7 @@ void HandleSecurity(void);
         }
         if (asyncTxResult == MRF_TX_PENDING)
         {
-            if (RF_INT_PIN == 0)
-                RFIF = 1;
+            RADIO_POLL_IRQ();
             if (MiWi_TickGetDiff(MiWi_TickGet(), asyncTxStart) > FORTY_MILI_SECOND)
             {
                 savedRFIE = RFIE;
@@ -1463,7 +1528,9 @@ void HandleSecurity(void);
                     MRF24J40Status.bits.TX_BUSY = 0;
                     MRF24J40Status.bits.TX_PENDING_ACK = 0;
                     MRF24J40Status.bits.TX_FAIL = 0;
+                    #if !RADIO_SPI_GUARD
                     RFIF = 0;
+                    #endif
                 }
                 RADIO_RESTORE_RFIE(savedRFIE);
             }
@@ -1534,8 +1601,8 @@ void HandleSecurity(void);
         }
         ++rxStats.spiRecoveries;
         recoveryAttempts = 0;
-        RFIF = (RF_INT_PIN == 0);
-        RFIE = 1;
+        radioIrqTailChain = 0;
+        RADIO_RESTORE_RFIE(1);
 #endif
         return TRUE;
     }
@@ -2490,6 +2557,10 @@ MIWI_TICK isrStart, isrEnd;
             BYTE i;
             BYTE j;
               
+            #if RADIO_SPI_GUARD
+            radioIrqInHandler = TRUE;
+            #endif
+
             //clear the interrupt flag as soon as possible such that another interrupt can
             //occur quickly.
             RFIF = 0;
@@ -2502,7 +2573,13 @@ MIWI_TICK isrStart, isrEnd;
     
                 //read the interrupt status register to see what caused the interrupt        
                 flags.Val=PHYGetShortRAMAddr(READ_ISRSTS);
-                if (RADIO_SPI_FAILED()) return;
+                if (RADIO_SPI_FAILED())
+                {
+                    #if RADIO_SPI_GUARD
+                    RadioIrqFinish(FALSE);
+                    #endif
+                    return;
+                }
 
                 if(flags.bits.RF_TXIF)
                 {
@@ -2549,6 +2626,9 @@ MIWI_TICK isrStart, isrEnd;
 //                    PHYSetShortRAMAddr(READ_SECISR, secStatus);  // Clear SECIF
                 }
             } //end of scope of RF interrupt handler
+            #if RADIO_SPI_GUARD
+            RadioIrqFinish(flags.bits.RF_TXIF || flags.bits.RF_RXIF || flags.bits.SECIF);
+            #endif
         } //end of if(RFIE && RFIF)
 
     END_OF_RF_INT:
