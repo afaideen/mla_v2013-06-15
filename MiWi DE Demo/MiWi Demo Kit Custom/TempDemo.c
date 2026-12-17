@@ -75,6 +75,140 @@ struct TempPacket
 }; 
 struct TempPacket NodeTemp[2];
 
+/* Foreground-owned samples indexed by connection table entry. */
+typedef struct
+{
+    BOOL valid;
+    BOOL longAddressValid;
+    BYTE longAddress[MY_ADDRESS_LENGTH];
+    APP_TEMP_RECORD record;
+} APP_TEMP_SLOT;
+static APP_TEMP_SLOT tempSlots[CONNECTION_SIZE];
+static DWORD tempAccepted, tempRejected;
+
+void APP_TempReset(void)
+{
+    BYTE i;
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        tempSlots[i].valid = FALSE;
+    tempAccepted = 0;
+    tempRejected = 0;
+}
+
+static BOOL TempSlotMatches(BYTE index)
+{
+    APP_TEMP_SLOT *slot;
+    BYTE j;
+    if (index >= CONNECTION_SIZE)
+        return FALSE;
+    slot = &tempSlots[index];
+    if (!slot->valid || !ConnectionTable[index].status.bits.isValid ||
+        !ConnectionTable[index].status.bits.shortAddressValid ||
+        slot->record.panId != myPANID.Val ||
+        slot->record.panId != ConnectionTable[index].PANID.Val ||
+        slot->record.shortAddress != ConnectionTable[index].AltAddress.Val ||
+        slot->longAddressValid != ConnectionTable[index].status.bits.longAddressValid)
+        return FALSE;
+    if (slot->longAddressValid)
+        for (j = 0; j < MY_ADDRESS_LENGTH; ++j)
+            if (slot->longAddress[j] != ConnectionTable[index].Address[j])
+                return FALSE;
+    return TRUE;
+}
+
+BOOL APP_TempGetRecord(BYTE index, APP_TEMP_RECORD *record)
+{
+    if (index >= CONNECTION_SIZE || record == NULL)
+        return FALSE;
+    if (!TempSlotMatches(index))
+    {
+        tempSlots[index].valid = FALSE;
+        return FALSE;
+    }
+    *record = tempSlots[index].record;
+    return TRUE;
+}
+
+void APP_TempGetStats(DWORD *accepted, DWORD *rejected, BYTE *active)
+{
+    BYTE i;
+    APP_TEMP_RECORD record;
+    *accepted = tempAccepted;
+    *rejected = tempRejected;
+    *active = 0;
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        if (APP_TempGetRecord(i, &record))
+            ++(*active);
+}
+
+/* TRUE means TEMP_PKT consumed, including invalid samples.
+ * Does not release the queue or retain packet pointers. */
+BOOL APP_TempHandleMessage(const RECEIVED_MESSAGE *message)
+{
+    const BYTE *payload;
+    WORD source, rawTemp;
+    signed long decodedTemp;
+    BYTE i, j;
+    APP_TEMP_SLOT *slot;
+    MIWI_TICK now;
+
+    if (message == NULL || message->Payload == NULL ||
+        message->PayloadSize == 0 || message->Payload[0] != TEMP_PKT)
+        return FALSE;
+    payload = message->Payload;
+    if (message->PayloadSize != TEMP_PKT_LENGTH ||
+        !message->flags.bits.srcPrsnt || !message->flags.bits.altSrcAddr ||
+        message->SourceAddress == NULL ||
+        message->SourcePANID.Val != myPANID.Val)
+    {
+        ++tempRejected;
+        return TRUE;
+    }
+    source = ((WORD)message->SourceAddress[1] << 8) | message->SourceAddress[0];
+    if (source == 0xFFFFu || source == myShortAddress.Val ||
+        source != (((WORD)payload[9] << 8) | payload[10]))
+    {
+        ++tempRejected;
+        return TRUE;
+    }
+    for (i = 0; i < CONNECTION_SIZE; ++i)
+        if (ConnectionTable[i].status.bits.isValid &&
+            ConnectionTable[i].status.bits.shortAddressValid &&
+            ConnectionTable[i].PANID.Val == message->SourcePANID.Val &&
+            ConnectionTable[i].AltAddress.Val == source)
+            break;
+    if (i == CONNECTION_SIZE)
+    {
+        ++tempRejected;
+        return TRUE;
+    }
+    slot = &tempSlots[i];
+    if (!TempSlotMatches(i))
+        slot->record.packetCount = 0;
+    slot->longAddressValid = ConnectionTable[i].status.bits.longAddressValid;
+    if (slot->longAddressValid)
+        for (j = 0; j < MY_ADDRESS_LENGTH; ++j)
+            slot->longAddress[j] = ConnectionTable[i].Address[j];
+    rawTemp = ((WORD)payload[5] << 8) | payload[6];
+    decodedTemp = (signed long)rawTemp;
+    if (rawTemp & 0x8000u)
+        decodedTemp -= 65536L;
+    now = MiWi_TickGet();
+    slot->record.panId = message->SourcePANID.Val;
+    slot->record.shortAddress = source;
+    slot->record.timestamp = ((DWORD)payload[1] << 24) |
+                             ((DWORD)payload[2] << 16) |
+                             ((DWORD)payload[3] << 8) | payload[4];
+    slot->record.temperatureTenths = (int16_t)decodedTemp;
+    slot->record.batteryHundredths = ((WORD)payload[7] << 8) | payload[8];
+    slot->record.rssi = message->PacketRSSI;
+    slot->record.receivedTick = now.Val;
+    ++slot->record.packetCount;
+    slot->valid = TRUE;
+    ++tempAccepted;
+    return TRUE;
+}
+
 BOOL Run_Demo;
 //unsigned char msg[] = "MiWi Rocks!";
 /*********************************************************************
@@ -113,7 +247,8 @@ void TempDemo(void)
     int16_t temp_, batt_;
     BYTE Pkt_Loss_Cnt = 0;
     BYTE index;
-    
+    APP_TEMP_RECORD displayRecord;
+
 	/*******************************************************************/
     // Dispaly Temp Demo Splach Screen
     /*******************************************************************/	
@@ -122,7 +257,8 @@ void TempDemo(void)
     LCDBacklightON();
     LCDDisplay((char *)"   Microchip       Temp Demo  ", 0, 0);
     LCDBacklightOFF();
-    Run_Demo = TRUE;    
+    Run_Demo = TRUE;
+    CurrentNodeIndex = 0;
     /*******************************************************************/
     // Initialize Temp Data Packet
     // NodeTemp[0] = Self
@@ -164,14 +300,13 @@ void TempDemo(void)
 		/*******************************************************************/
         if ((MiWi_TickGetDiff(tick2,tick3) > (ONE_SECOND * DISPLAY_CYCLE_INTERVAL)))
         {
-//            if((ConnectionTable[CurrentNodeIndex].status.bits.isValid))
-//            {
-//                CurrentNodeIndex++;
-//            }
-//            else
-//            {
-                CurrentNodeIndex = 0;
-//            }
+            /* Slot zero is self; slots 1 through CONNECTION_SIZE are peers. */
+            do
+            {
+                if (++CurrentNodeIndex > CONNECTION_SIZE)
+                    CurrentNodeIndex = 0;
+            } while (CurrentNodeIndex != 0 &&
+                     !APP_TempGetRecord(CurrentNodeIndex - 1, &displayRecord));
 
             PrintTempLCD();
 
@@ -290,7 +425,9 @@ void TempDemo(void)
         APP_RX_DiagnosticsTask();
                 if(APP_RX_MessageAvailable())
                 {
-                    if(appRxMessage.Payload[0] == ACK_PKT)
+                    if (APP_TempHandleMessage(&appRxMessage))
+                        APP_RX_RecordPacket();
+                    else if(appRxMessage.Payload[0] == ACK_PKT)
                         Run_Demo = FALSE;
                         
                     APP_RX_DiscardMessage();
@@ -312,8 +449,14 @@ void TempDemo(void)
         // structure of RECEIVED_MESSAGE.
         /*******************************************************************/
         if(APP_RX_MessageAvailable())
-        {    
-            
+        {
+            if (APP_TempHandleMessage(&appRxMessage))
+            {
+                APP_RX_RecordPacket();
+                APP_RX_DiscardMessage();
+                continue;
+            }
+
             /*******************************************************************/	
             // Check if Message from known Connection
             /*******************************************************************/    
@@ -333,7 +476,6 @@ void TempDemo(void)
 			
             if (index == 0xFF)
                 APP_RX_DiscardMessage();
-            tick3 = MiWi_TickGet();
         }
     }   
 }
@@ -622,54 +764,56 @@ WORD Read_VBGVoltage(void)
 **********************************************************************/
 void PrintTempLCD(void)
 {
-    int i, len1, len2;
-    int intpart, decpart, intpartF, decpartF, intbatt, decbatt;
-    float tempC = NodeTemp[CurrentNodeIndex].TempValue;
-    float tempF = tempC * 9.0 / 5.0 + 32.0;
-    float batt = NodeTemp[CurrentNodeIndex].BattValue;
-
-    // Clear the buffer
-    LCDErase();
-
-    // ---- Line 1: Addr TempC/TempF (e.g. "00FF 25.3C/77.5F") ----
-    intpart = (int)tempC;
-    decpart = (int)((tempC - intpart) * 10.0 + 0.5);
-    if(decpart < 0) decpart = -decpart;
-    intpartF = (int)tempF;
-    decpartF = (int)((tempF - intpartF) * 10.0 + 0.5);
-    if(decpartF < 0) decpartF = -decpartF;
-
-    sprintf((char *)&LCDText[0], (const far rom char *)"%02X%02X %2d.%1dC/%2d.%1dF",
-        NodeTemp[CurrentNodeIndex].NodeAddress[1],
-        NodeTemp[CurrentNodeIndex].NodeAddress[0],
-        intpart, decpart, intpartF, decpartF);
-
-    // Pad line 1 to 16 chars
-    len1 = strlen((char *)&LCDText[0]);
-    for(i = len1; i < 16; i++)
-        LCDText[i] = ' ';
-
-    // ---- Line 2: Battery voltage (e.g. "Batt:3.76V") ----
-#if defined(__PIC32MX__)
-    if (CurrentNodeIndex == 0) {
-        sprintf((char *)&LCDText[16], (const far rom char *)"Batt: N/A");
-    } else
-#endif
+    APP_TEMP_RECORD record;
+    char line1[17], line2[17];
+    signed long tenths, magnitude;
+    WORD address, battery;
+    BYTE rssi, i;
+    BOOL remote;
+    remote = CurrentNodeIndex != 0 &&
+             APP_TempGetRecord(CurrentNodeIndex - 1, &record);
+    if (remote)
     {
-        intbatt = (int)batt;
-        decbatt = (int)((batt - intbatt) * 100.0 + 0.5);
-        if(decbatt < 0) decbatt = -decbatt;
-        sprintf((char *)&LCDText[16], (const far rom char *)"Batt:%d.%02dV", intbatt, decbatt);
+        address = record.shortAddress;
+        tenths = record.temperatureTenths;
+        battery = record.batteryHundredths;
+        rssi = record.rssi;
     }
-
-    // Pad line 2 to 16 chars
-    len2 = strlen((char *)&LCDText[16]);
-    for(i = 16 + len2; i < 32; i++)
-        LCDText[i] = ' ';
-
-    // Null-terminate for safety
+    else
+    {
+        CurrentNodeIndex = 0;
+        address = myShortAddress.Val;
+        tenths = (signed long)(NodeTemp[0].TempValue * 10.0f);
+        battery = (WORD)(NodeTemp[0].BattValue * 100.0f);
+        rssi = 0;
+    }
+    magnitude = tenths < 0 ? -tenths : tenths;
+    sprintf(line1, "%04X %s%ld.%ldC", (unsigned int)address,
+            tenths < 0 ? "-" : "", magnitude / 10L, magnitude % 10L);
+    if (remote)
+    {
+        if (battery == 0)
+            sprintf(line2, "Batt:N/A R%u", (unsigned int)rssi);
+        else
+            sprintf(line2, "B%u.%02uV R%u", (unsigned int)(battery / 100u),
+                    (unsigned int)(battery % 100u), (unsigned int)rssi);
+    }
+    else
+    {
+#if defined(__PIC32MX__)
+        sprintf(line2, "Batt: N/A");
+#else
+        sprintf(line2, "Batt:%u.%02uV", (unsigned int)(battery / 100u),
+                (unsigned int)(battery % 100u));
+#endif
+    }
+    LCDErase();
+    for (i = 0; i < 16; ++i)
+    {
+        LCDText[i] = i < strlen(line1) ? line1[i] : ' ';
+        LCDText[i + 16] = i < strlen(line2) ? line2[i] : ' ';
+    }
     LCDText[32] = 0;
-
     LCDUpdate();
 }
 int FindConnectionIndexByShortAddr(uint8_t* addr)

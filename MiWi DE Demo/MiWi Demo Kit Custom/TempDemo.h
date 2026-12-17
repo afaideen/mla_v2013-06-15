@@ -8,7 +8,7 @@
 *
 * Copyright and Disclaimer Notice
 *
-* Copyright © 2007-2010 Microchip Technology Inc.  All rights reserved.
+* Copyright ¬© 2007-2010 Microchip Technology Inc.  All rights reserved.
 *
 * Microchip licenses to you the right to use, modify, copy and distribute 
 * Software only when embedded on a Microchip microcontroller or digital 
@@ -19,7 +19,7 @@
 * You should refer to the license agreement accompanying this Software for 
 * additional information regarding your rights and obligations.
 *
-* SOFTWARE AND DOCUMENTATION ARE PROVIDED ìAS ISî WITHOUT WARRANTY OF ANY 
+* SOFTWARE AND DOCUMENTATION ARE PROVIDED ‚ÄúAS IS‚Äù WITHOUT WARRANTY OF ANY 
 * KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION, ANY 
 * WARRANTY OF MERCHANTABILITY, TITLE, NON-INFRINGEMENT AND FITNESS FOR A 
 * PARTICULAR PURPOSE. IN NO EVENT SHALL MICROCHIP OR ITS LICENSORS BE 
@@ -69,6 +69,23 @@ BOOL sendReplyConfigTo(BYTE *sourceAddress);
 BOOL sendPONGPKT(void);
 BOOL sendReplyConfigPKT(void);
 void CheckPKT(BYTE i);
+
+#define TEMP_PKT_LENGTH 11u
+typedef struct
+{
+    WORD panId;
+    WORD shortAddress;
+    int16_t temperatureTenths;
+    WORD batteryHundredths;
+    BYTE rssi;
+    DWORD timestamp;
+    DWORD receivedTick;
+    DWORD packetCount;
+} APP_TEMP_RECORD;
+void APP_TempReset(void);
+BOOL APP_TempHandleMessage(const RECEIVED_MESSAGE *message);
+BOOL APP_TempGetRecord(BYTE index, APP_TEMP_RECORD *record);
+void APP_TempGetStats(DWORD *accepted, DWORD *rejected, BYTE *active);
 #if defined(__PIC32MX__) && defined(MRF24J40)
 /* Foreground application RX FIFO. The exposed message is valid until discard. */
 #define APP_RX_QUEUE_DEPTH 8

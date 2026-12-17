@@ -205,6 +205,10 @@ void APP_RX_RecordPacket(void)
 
 void APP_RX_DiagnosticsTask(void)
 {
+#if defined(ENABLE_CONSOLE)
+        DWORD tempOk, tempBad;
+        BYTE tempActive;
+#endif
 #ifdef MIWI_PRO_ASYNC_TX
         if (!MRF24J40_SpiFaultActive())
             MiWiPRO_DirectTxTask();
@@ -275,6 +279,11 @@ void APP_RX_DiagnosticsTask(void)
                     (unsigned long)txStatsSnapshot.retries,
                     (unsigned long)txStatsSnapshot.stale);
 #endif
+                APP_TempGetStats(&tempOk, &tempBad, &tempActive);
+                sprintf(rxReport + strlen(rxReport),
+                    "[TEMP] ok=%lu bad=%lu nodes=%u\r\n",
+                    (unsigned long)tempOk, (unsigned long)tempBad,
+                    (unsigned int)tempActive);
                 rxReportPos = 0;
             }
 #endif
@@ -399,7 +408,14 @@ void main(void)
         {
             Nop();
             if(APP_RX_MessageAvailable())
-            {   
+            {
+                if (APP_TempHandleMessage(&appRxMessage))
+                {
+                    APP_RX_RecordPacket();
+                    APP_RX_DiscardMessage();
+                }
+                else
+                {
                 /* Copy before releasing the application slot. Reply APIs can poll the stack. */
                 payloadLength = appRxMessage.PayloadSize;
                 sourceLength = 0;
@@ -457,6 +473,7 @@ void main(void)
                     
                 }
                 } /* valid copied payload */
+                } /* non-temperature packet */
             }
 
             Nop();
@@ -487,6 +504,7 @@ void main(void)
                         break;
                     }
                 }
+                APP_TempReset();
                 MiApp_ProtocolInit(useStoredNetwork);    
 				if(useStoredNetwork) {
 					LCDDisplay((char *)"Network Restored!", 0, 400);
